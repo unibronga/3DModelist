@@ -735,6 +735,25 @@ button, input, textarea, select { font: inherit; color: inherit; }
   background: rgba(0, 0, 0, 0.55); color: #fff;
 }
 
+/* ── окно Мака без заголовка (electron/main.cjs, titleBarStyle: hidden) ────
+   Меню — в системной строке вверху экрана, своей полосы нет. Кнопки окна
+   стоят поверх верха левой колонки; за него и за шапку правой панели окно
+   тянется мышью. Отступ — в настоящих пикселях: кнопки окна не масштабируются. */
+[data-frame="mac"] { --menu-h: 0px; }
+[data-frame="mac"] .menubar { display: none; }
+[data-frame="mac"] .side { padding-top: calc(44px / var(--ui)); }
+[data-frame="mac"] .side::before {
+  content: ''; position: fixed; left: 0; top: 0; z-index: 5;
+  width: 250px; height: calc(44px / var(--ui));
+  -webkit-app-region: drag;
+}
+[data-frame="mac"] .brand, [data-frame="mac"] .panel-head { -webkit-app-region: drag; }
+[data-frame="mac"] .panel-head :is(button, input, select, textarea, a, .ref, .seg) { -webkit-app-region: no-drag; }
+/* окна и всплывашки поверх шапки: без этого щелчок по ним тянул бы окно */
+[data-frame="mac"] :is(.modal, .lightbox, .welcome-back, .toast, .pop-menu, .dl-pop) { -webkit-app-region: no-drag; }
+[data-frame="mac"][data-fullscreen="1"] .side { padding-top: 16px; }
+[data-frame="mac"][data-fullscreen="1"] .side::before { display: none; }
+
 /* ── строка меню, как в 3DPainter ──────────────────────────────────────── */
 .menubar {
   position: relative; z-index: 30;

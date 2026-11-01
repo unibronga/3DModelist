@@ -14,4 +14,9 @@ contextBridge.exposeInMainWorld('modelist', {
   // «Правка» из меню окна: страница решает, отменять правку модели или текста.
   onEdit: (cb) => ipcRenderer.on('edit', (_e, a) => cb(a)),
   nativeEdit: (a) => ipcRenderer.send('edit-native', a),
+  // Мак: окно без заголовка, меню страницы — в системной строке вверху экрана.
+  frame: process.platform === 'darwin' ? 'mac' : null,
+  setMenu: (menus) => ipcRenderer.send('page-menu', menus),
+  onMenu: (cb) => ipcRenderer.on('menu', (_e, mi, ii) => cb(mi, ii)),
+  onFullscreen: (cb) => ipcRenderer.on('fullscreen', (_e, on) => cb(on)),
 });

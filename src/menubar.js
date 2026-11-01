@@ -79,6 +79,23 @@ export class MenuBar {
     });
   }
 
+  // Меню для системной строки Мака: те же пункты простыми данными.
+  describe() {
+    return this.menus.map((m) => ({ title: text(m.title), items: m.items.map((item) => (item === '-' ? '-' : {
+      label: text(item.label),
+      hint: item.hint || '',
+      type: item.radio ? 'radio' : item.checked ? 'checkbox' : 'normal',
+      checked: !!(item.checked ? item.checked() : item.radio ? item.radio() : false),
+      enabled: !(item.disabled && item.disabled()),
+    })) }));
+  }
+
+  // Щелчок по пункту системного меню.
+  run(i, k) {
+    const item = this.menus[i]?.items[k];
+    if (item && item !== '-' && !(item.disabled && item.disabled())) item.action();
+  }
+
   // Галочки и доступность — перед каждым показом.
   refresh() {
     for (const m of this.menus) {

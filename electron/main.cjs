@@ -51,6 +51,9 @@ function createWindow() {
     minHeight: 680,
     title: '3DModelist',
     backgroundColor: windowBackground(),
+    // Мак: без полосы заголовка — кнопки окна поверх левой колонки, тянуть окно
+    // можно за её верх и шапку правой панели (src/style.css, [data-frame="mac"]).
+    ...(isMac ? { titleBarStyle: 'hidden', trafficLightPosition: { x: 18, y: 18 } } : {}),
     // Проверки (снимок, самопроверка) — в невидимом окне: не всплывают у человека на экране.
     show: !(process.env.MODELIST_SCREENSHOT || process.env.MODELIST_SELFTEST),
     paintWhenInitiallyHidden: true,
@@ -113,6 +116,9 @@ function createWindow() {
     }
     app.quit();
   });
+  // Во весь экран кнопок окна нет — странице не нужно оставлять под них место.
+  win.on('enter-full-screen', () => win.webContents.send('fullscreen', true));
+  win.on('leave-full-screen', () => win.webContents.send('fullscreen', false));
   win.webContents.on('did-fail-load', (_e, code, desc, u) => {
     console.error('[3DModelist] страница не загрузилась:', code, desc, u);
   });
@@ -158,16 +164,60 @@ function editMenu() {
 }
 ipcMain.on('edit-native', (e, a) => { if (EDIT_ACTIONS.includes(a)) e.sender[a](); });
 
+// На Маке меню страницы (Файл, Вид, Задача, Blender, Справка) живёт в
+// системной строке вверху экрана, а не отдельной полосой в окне (владелец 01.11).
+// Страница присылает описание — надписи, клавиши, галочки; щелчок уходит
+// обратно в страницу номером меню и пункта.
+const isMac = process.platform === 'darwin';
+let pageMenu = null;      // [{ title, items: ['-' | { label, hint, type, checked, enabled }] }]
+let pageMenuKey = '';     // надписи и клавиши: поменялись — меню собирается заново
+
+// Подсказка страницы («⌘N», «⌘−», «F1», «1») → клавиша меню.
+function accel(hint) {
+  if (!hint) return undefined;
+  const mod = /^(⌘|Ctrl\+)/.test(hint);
+  const k = hint.replace(/^(⌘|Ctrl\+)/, '');
+  return (mod ? 'CmdOrCtrl+' : '') + ({ '+': 'Plus', '−': '-' }[k] || k);
+}
+
+function pageSubmenu(m, mi) {
+  return { label: m.title, submenu: m.items.map((it, ii) => (it === '-' ? { type: 'separator' } : {
+    id: `page:${mi}:${ii}`, label: it.label, type: it.type, checked: it.checked, enabled: it.enabled,
+    accelerator: accel(it.hint),
+    // Клавиши страница ловит сама (и в поле ввода не трогает) — нажатие,
+    // дошедшее до меню, второй раз не исполняем.
+    click: (_i, _w, e) => { if (!e?.triggeredByAccelerator) win?.webContents.send('menu', mi, ii); },
+  })) };
+}
+
+ipcMain.on('page-menu', (_e, menus) => {
+  if (!isMac || !Array.isArray(menus)) return;
+  const key = JSON.stringify(menus.map((m) => [m.title, m.items.map((it) => (it === '-' ? it : [it.label, it.hint, it.type]))]));
+  pageMenu = menus;
+  if (key !== pageMenuKey) { pageMenuKey = key; buildMenu(); return; }
+  // Те же пункты — только галочки и доступность, без пересборки (не закрывает раскрытое меню).
+  const menu = Menu.getApplicationMenu();
+  menus.forEach((m, mi) => m.items.forEach((it, ii) => {
+    const item = it !== '-' && menu?.getMenuItemById(`page:${mi}:${ii}`);
+    if (item) { item.checked = it.checked; item.enabled = it.enabled; }
+  }));
+});
+
 // Системное меню: подписи ролей macOS показывает на языке системы, а язык
 // самой студии выбирается в её настройках.
 function buildMenu() {
-  const isMac = process.platform === 'darwin';
+  const own = isMac && pageMenu ? pageMenu.map(pageSubmenu) : [];
+  const file = own.shift();
+  const help = own.pop();
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     ...(isMac ? [{ role: 'appMenu' }] : []),
+    ...(file ? [file] : []),
     editMenu(),
+    ...own,                                   // Вид, Задача, Blender
     // viewMenu не берём: его ⌘+/⌘− масштабирует страницу, а у студии свой
     // размер интерфейса на тех же клавишах — один смысл, один регулятор.
     { role: 'windowMenu', submenu: [{ role: 'minimize' }, { role: 'zoom' }, { type: 'separator' }, { role: 'togglefullscreen' }, { role: 'toggleDevTools' }, { type: 'separator' }, { role: 'front' }] },
+    ...(help ? [{ ...help, role: 'help' }] : []),
   ]));
 }
 

@@ -13,6 +13,8 @@
       var k = parseFloat(localStorage.getItem('modelist.scale'));
       if (k >= 0.8 && k <= 1.4) document.documentElement.style.setProperty('--ui', String(k));
     } catch (e) { /* приватный режим */ }
+    // Окно Мака без заголовка: меню — в системной строке, кнопки окна — поверх левой колонки.
+    if (window.modelist && window.modelist.frame) document.documentElement.dataset.frame = window.modelist.frame;
   </script>
   <link rel="stylesheet" href="./src/style.css" />
 </head>

@@ -1563,6 +1563,22 @@ const menuBar = new MenuBar($('#menubar'), [
 ]);
 onLangChange(() => menuBar.relabel());
 
+// Мак: меню — в системной строке вверху экрана. Галочки и доступность там
+// не спросишь в момент раскрытия, поэтому меню получает их заранее — при
+// каждой перемене (сверка раз в 0,4 с, отправка только если что-то сменилось).
+if (host?.frame === 'mac' && host.setMenu) {
+  let sent = '';
+  const sync = () => {
+    const d = menuBar.describe();
+    const s = JSON.stringify(d);
+    if (s !== sent) { sent = s; host.setMenu(d); }
+  };
+  host.onMenu((i, k) => { menuBar.run(i, k); sync(); });
+  host.onFullscreen((on) => { document.documentElement.dataset.fullscreen = on ? '1' : ''; });
+  sync();
+  setInterval(sync, 400);
+}
+
 // Открыть модель с диска — просто посмотреть, в рабочую папку она не копируется.
 // ── 3DPainter: открыть его проект готовой моделью, сохранить обратно ──────
 // Слои сводит страница (src/painter.js), модель кладёт сервер (server/painter.mjs).

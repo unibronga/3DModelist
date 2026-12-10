@@ -17,6 +17,7 @@ import { initTooltips } from './tooltip.js';
 import { Tools } from './tools.js';
 import { Fixer } from './fix.js';
 import { paintToGlb, paintModelWithRig, isPaint, toBase64 } from './painter.js';
+import { installMcp } from './mcp.js';
 
 // Короткий markdown агента: абзацы, списки, **жирный**, `код`, пути проекта — ссылками.
 function md(src) {
@@ -74,10 +75,15 @@ const S = {
   draft: freshDraft(),
 };
 
+// «Без подтверждения спеки» — последний выбор человека, для новых задач.
+function autoSpecPref() {
+  try { return localStorage.getItem('modelist.autoSpec') === '1'; } catch { return false; }
+}
+
 function freshDraft() {
   return {
     name: '', brief: '', route: 'script', uploads: [], refPaths: [],
-    agent: { model: 'opus', effort: 'high', critic: 'opus' },
+    agent: { model: 'opus', effort: 'high', critic: 'opus', autoSpec: autoSpecPref() },
     gen: { model: 'tripo3d/p2/image-to-3d', texture: false, detail: null, height: null },
   };
 }
@@ -503,7 +509,7 @@ function renderModelBar() {
     host?.openPath && el('button', { class: 'btn', title: t('tip.folder'), onclick: () => reveal(src.slice(0, src.lastIndexOf('/'))) }, t('bar.folder')),
     tk && (done
       ? el('button', { class: 'btn', title: t('tip.reopen'), onclick: () => patch({ state: 'open' }) }, '↩ ' + t('task.reopen'))
-      : el('button', { class: 'btn primary', disabled: !!tk.running, title: t('tip.done'), onclick: () => patch({ state: 'done' }) }, '✓ ' + t('bar.done'))),
+      : el('button', { class: 'btn primary', id: 'bar-done', disabled: !!tk.running, title: t('tip.done'), onclick: () => patch({ state: 'done' }) }, '✓ ' + t('bar.done'))),
   ].filter(Boolean));
 }
 
@@ -651,7 +657,7 @@ function modelNote(id) {
 
 function agentBlock(agent, onChange, what) {
   const billing = H.health?.claude?.mode === 'api' ? t('billing.api') : t('billing.sub');
-  return el('div', { class: 'card' },
+  return el('div', { class: 'card', id: 'f-agents' },
     el('div', { class: 'card-h' }, t('agents.title'), el('span', { class: 'badge' }, billing)),
     what && el('div', { class: 'muted' }, what),
     el('div', { class: 'agent-row' },
@@ -667,7 +673,16 @@ function agentBlock(agent, onChange, what) {
       ], agent.effort, (v) => onChange({ effort: v }), 'full')),
     el('div', { class: 'agent-row' },
       el('span', { class: 'muted' }, t('agents.critic')),
-      modelSelect(agent.critic, { critic: true, onChange: (v) => onChange({ critic: v }) })));
+      modelSelect(agent.critic, { critic: true, onChange: (v) => onChange({ critic: v }) })),
+    el('label', { class: 'check' },
+      el('input', {
+        type: 'checkbox', checked: agent.autoSpec === true,
+        onchange: (e) => {
+          try { localStorage.setItem('modelist.autoSpec', e.target.checked ? '1' : '0'); } catch { /* приватный режим */ }
+          onChange({ autoSpec: e.target.checked });
+        },
+      }),
+      el('span', {}, t('agents.autoSpec'), el('div', { class: 'muted' }, t('agents.autoSpec.hint')))));
 }
 
 // ── правая панель: новая модель ───────────────────────────────────────────
@@ -784,6 +799,7 @@ function renderNewForm() {
   const todo = blockers();
   if (!isGen && H.health?.blender?.bin === false) todo.push(t('block.blenderForScript'));
   const start = el('button', {
+    id: 'f-start',
     class: 'btn big wide ' + (isGen ? 'accent' : 'primary'),
     title: t(isGen ? 'tip.startGen' : 'tip.startScript'),
     disabled: !hasRef || !d.name.trim() || todo.length > 0,
@@ -804,10 +820,10 @@ function renderNewForm() {
         drop, input, el('div', { class: 'refs' }, ...refThumbs), pick),
       el('div', { class: 'field' },
         el('div', { class: 'label' }, t('form.name')),
-        el('input', { class: 'input', value: d.name, placeholder: t('form.name.ph'), oninput: (e) => { d.name = e.target.value; start.disabled = !hasRef || !d.name.trim() || todo.length > 0; } })),
+        el('input', { class: 'input', id: 'f-name', value: d.name, placeholder: t('form.name.ph'), oninput: (e) => { d.name = e.target.value; start.disabled = !hasRef || !d.name.trim() || todo.length > 0; } })),
       el('div', { class: 'field' },
         el('div', { class: 'label' }, t('form.brief'), el('span', { class: 'hint' }, t('form.optional'))),
-        el('textarea', { class: 'textarea', placeholder: t('form.brief.ph'), oninput: (e) => { d.brief = e.target.value; } }, d.brief)),
+        el('textarea', { class: 'textarea', id: 'f-brief', placeholder: t('form.brief.ph'), oninput: (e) => { d.brief = e.target.value; } }, d.brief)),
       el('div', { class: 'field' },
         el('div', { class: 'label' }, t('form.route')),
         segment([
@@ -956,7 +972,8 @@ function renderProcess() {
   const since = tk.turn_started_at || now;
   const quiet = now - lastT;                       // сколько нет новых действий
   const stalled = quiet > 600;
-  box.replaceChildren(
+  // replaceChildren — не el(): false он печатает словом, поэтому пустое отсеиваем.
+  box.replaceChildren(...[
     el('div', { class: 'proc-head' },
       el('span', { class: 'spinner' }),
       el('div', {},
@@ -969,7 +986,8 @@ function renderProcess() {
       : t('proc.agent.quiet', { time: clock(quiet) })),
     stalled && el('div', { class: 'row' },
       el('button', { class: 'btn primary', title: t('tip.restartTurn'), onclick: restartTurn }, t('proc.agent.restart')),
-      el('button', { class: 'btn ghost', title: t('tip.stop'), onclick: () => api(`/tasks/${tk.id}/stop`, { method: 'POST' }).then(() => refreshTask()) }, t('chat.stop'))));
+      el('button', { class: 'btn ghost', title: t('tip.stop'), onclick: () => api(`/tasks/${tk.id}/stop`, { method: 'POST' }).then(() => refreshTask()) }, t('chat.stop'))),
+  ].filter(Boolean));
 }
 
 // «Перезапустить»: остановить ход и, как только он погас, отправить «Продолжай».
@@ -1072,18 +1090,18 @@ function renderTaskPanel() {
     running
       ? el('div', { class: 'row between' },
         el('div', { class: 'typing' }, t('chat.working')),
-        el('button', { class: 'btn danger', title: t('tip.stop'), onclick: () => api(`/tasks/${tk.id}/stop`, { method: 'POST' }).then(refreshTask) }, t('chat.stop')))
+        el('button', { class: 'btn danger', id: 'chat-stop', title: t('tip.stop'), onclick: () => api(`/tasks/${tk.id}/stop`, { method: 'POST' }).then(refreshTask) }, t('chat.stop')))
       : null,
     el('div', { class: 'pins-list', id: 'pins-list', hidden: true }),
     !running && started && el('div', { class: 'quick' },
-      el('button', { class: 'btn', title: t('tip.quickOk'), onclick: () => send(t('quick.ok.msg')) }, t('quick.ok')),
+      el('button', { class: 'btn', id: 'q-ok', title: t('tip.quickOk'), onclick: () => send(t('quick.ok.msg')) }, t('quick.ok')),
       el('button', { class: 'btn', title: t('tip.quickGo'), onclick: () => send(t('quick.go.msg')) }, t('quick.go')),
       // Точечная правка — там же, где пишут правки: метка на модели + слова.
       el('button', { class: 'btn pin-quick' + (pins.mode ? ' on' : ''), title: t('tip.view.pin'), onclick: () => togglePinMode() }, '📍 ' + t('quick.pin'))),
     !running && ta,
     !running && (started
-      ? el('button', { class: 'btn primary', title: t('tip.send'), onclick: () => send() }, t('chat.send'))
-      : el('button', { class: 'btn primary big', disabled: !genReady, title: t('tip.startAgent'), onclick: () => send(ta.value.trim()) },
+      ? el('button', { class: 'btn primary', id: 'chat-send', title: t('tip.send'), onclick: () => send() }, t('chat.send'))
+      : el('button', { class: 'btn primary big', id: 'chat-start', disabled: !genReady, title: t('tip.startAgent'), onclick: () => send(ta.value.trim()) },
         tk.route === 'generator' ? t('chat.handOver') : t('chat.startAgent'))),
   );
 
@@ -1307,15 +1325,21 @@ let lastPanelKey = '';
 async function refreshTask(first = false) {
   if (!S.sel) return;
   const id = S.sel;
+  const after = S.eventsTotal;
   const [tk, ev] = await Promise.all([
     api(`/tasks/${id}`),
-    api(`/tasks/${id}/events?after=${S.eventsTotal}`),
+    api(`/tasks/${id}/events?after=${after}`),
   ]);
   if (S.sel !== id) return;
   S.task = tk;
-  const hadNew = ev.events.length > 0;
-  S.events.push(...ev.events);
-  S.eventsTotal = ev.total;
+  // Два опроса разом (таймер и действие) приносят одни и те же события —
+  // берёт их только тот, кто спрашивал с текущего места, иначе лента двоится.
+  const fresh = S.eventsTotal === after;
+  const hadNew = fresh && ev.events.length > 0;
+  if (fresh) {
+    S.events.push(...ev.events);
+    S.eventsTotal = ev.total;
+  }
 
   // Панель перерисовываем целиком только когда поменялось её устройство —
   // иначе опрос сбрасывал бы набранный текст.
@@ -1386,6 +1410,24 @@ function openLibrary() {
   document.body.append(back);
 }
 $('#lib-all').addEventListener('click', openLibrary);
+
+// Заголовки «Задачи» и «Готовые модели» сворачивают свой список; что свёрнуто — помним.
+for (const btn of document.querySelectorAll('.sec-toggle')) {
+  const sec = btn.dataset.sec, key = 'modelist.side.closed.' + sec;
+  const apply = (closed) => {
+    $('#' + sec).classList.toggle('closed', closed);
+    $('#head-' + sec).classList.toggle('closed', closed);
+    btn.setAttribute('aria-expanded', String(!closed));
+  };
+  let closed = false;
+  try { closed = localStorage.getItem(key) === '1'; } catch { /* приватный режим */ }
+  apply(closed);
+  btn.addEventListener('click', () => {
+    closed = !closed;
+    apply(closed);
+    try { localStorage.setItem(key, closed ? '1' : '0'); } catch { /* приватный режим */ }
+  });
+}
 $('#open-settings').addEventListener('click', () => openSettings());
 $('#blender').addEventListener('click', () => { if (!$('#blender').classList.contains('on')) openSettings('blender'); });
 
@@ -1726,5 +1768,11 @@ async function boot() {
   setInterval(() => { refreshTasks().catch(() => {}); }, 3000);
   setInterval(() => { refreshLibrary().catch(() => {}); renderBlender(); refreshHealth().then(renderHealth, () => {}); }, 8000);
 }
+
+// Доступ для Claude (MCP): инструменты действуют через это же окно (src/mcp.js).
+installMcp({
+  S, H, viewer, blockers, openSettings, evText, toolText, freshDraft, libMain, setViewMode,
+  selectTask, selectLibrary, refreshTask, refreshTasks, refreshLibrary, renderPanel,
+});
 
 boot().catch((e) => toast('3DModelist: ' + errText(e), true));

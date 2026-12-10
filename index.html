@@ -33,12 +33,15 @@
         </div>
       </div>
       <div class="blender" id="blender"><span class="dot"></span><span class="txt">Blender…</span></div>
+      <!-- Доступ для Claude (MCP): видно, что он включён и когда Claude управляет окном -->
+      <div class="mcp-pill" id="mcp-pill" hidden><span class="dot"></span><span class="txt"></span></div>
       <button class="btn primary wide" id="new-task" data-i18n-title="tip.newTask">＋ <span data-i18n="side.new"></span></button>
 
-      <div class="side-head" data-i18n="side.tasks"></div>
+      <!-- Заголовок сворачивает свой список; у каждого списка своя прокрутка -->
+      <div class="side-head row-head" id="head-tasks"><button class="sec-toggle" data-sec="tasks" data-i18n-title="tip.secToggle"><span class="chev"></span><span data-i18n="side.tasks"></span></button></div>
       <nav class="list" id="tasks"></nav>
 
-      <div class="side-head row-head"><span data-i18n="side.library" data-i18n-title="lib.sub.short"></span><button class="link-btn" id="lib-all" data-i18n-title="tip.libAll"><span data-i18n="lib.all"></span> ›</button></div>
+      <div class="side-head row-head" id="head-library"><button class="sec-toggle" data-sec="library" data-i18n-title="tip.secToggle"><span class="chev"></span><span data-i18n="side.library"></span></button><button class="link-btn" id="lib-all" data-i18n-title="tip.libAll"><span data-i18n="lib.all"></span> ›</button></div>
       <nav class="list" id="library"></nav>
 
       <div class="side-foot">

@@ -7,7 +7,8 @@
  * нужен ровно один мостик — выбрать папку системным диалогом (preload.cjs).
  */
 
-const { app, BrowserWindow, Menu, shell, ipcMain, dialog, nativeTheme } = require('electron');
+const { app, BrowserWindow, Menu, shell, ipcMain, dialog, nativeTheme, clipboard } = require('electron');
+const { McpServer } = require('./mcp.cjs');
 const path = require('node:path');
 const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
@@ -22,6 +23,8 @@ const DEV_URL = process.env.MODELIST_DEV_URL;
 let win = null;
 let server = null;
 let url = null;
+let settingsMod = null;   // server/settings.mjs — рабочая папка для MCP
+let mcp = null;           // MCP-сервер для других сессий Claude (electron/mcp.cjs)
 
 async function startServer() {
   const mod = await import(pathToFileURL(path.join(__dirname, '..', 'server', 'server.mjs')).href);
@@ -30,7 +33,28 @@ async function startServer() {
   server = mod;
   url = `http://127.0.0.1:${r.port}/`;
   console.log('[3DModelist] сервер:', url);
+  settingsMod = await import(pathToFileURL(path.join(__dirname, '..', 'server', 'settings.mjs')).href);
 }
+
+// MCP: свой порт и ключ в mcp.json рядом с настройками; по умолчанию выключен.
+async function startMcp() {
+  mcp = new McpServer({
+    file: path.join(app.getPath('userData'), 'mcp.json'),
+    page: () => (win && !win.isDestroyed() ? win.webContents : null),
+    serverUrl: () => url,
+    workspace: () => { try { return settingsMod.load().workspace || ''; } catch { return ''; } },
+    version: app.getVersion(),
+  });
+  if (mcp.cfg.enabled) await mcp.start();
+}
+ipcMain.handle('mcp-state', () => mcp?.state() || null);
+ipcMain.handle('mcp-update', (_e, patch) => mcp?.update(patch || {}));
+ipcMain.handle('mcp-new-key', () => mcp?.newKey());
+ipcMain.handle('mcp-copy', (_e, s) => { clipboard.writeText(String(s || '')); return true; });
+ipcMain.handle('mcp-pick-folder', async () => {
+  const r = await dialog.showOpenDialog(win, { properties: ['openDirectory', 'createDirectory'] });
+  return r.canceled ? null : r.filePaths[0];
+});
 
 // Цвет окна до отрисовки страницы — по теме из настроек, иначе тёмная тема мигает светлым.
 function windowBackground() {
@@ -55,7 +79,7 @@ function createWindow() {
     // можно за её верх и шапку правой панели (src/style.css, [data-frame="mac"]).
     ...(isMac ? { titleBarStyle: 'hidden', trafficLightPosition: { x: 18, y: 18 } } : {}),
     // Проверки (снимок, самопроверка) — в невидимом окне: не всплывают у человека на экране.
-    show: !(process.env.MODELIST_SCREENSHOT || process.env.MODELIST_SELFTEST),
+    show: !(process.env.MODELIST_SCREENSHOT || process.env.MODELIST_SELFTEST || process.env.MODELIST_HEADLESS),
     paintWhenInitiallyHidden: true,
     webPreferences: {
       contextIsolation: true,
@@ -69,6 +93,7 @@ function createWindow() {
   win.loadURL((DEV_URL || url) + open);
 
   win.webContents.on('did-finish-load', async () => {
+    setTimeout(() => mcp?.pushStatus(), 1500);          // строка «Claude подключён» в окне
     // Снимок окна для README: MODELIST_SCREENSHOT=docs/screenshot.png npm run desktop
     if (process.env.MODELIST_SCREENSHOT) {
       await new Promise((r) => setTimeout(r, Number(process.env.MODELIST_SCREENSHOT_DELAY || 4000)));
@@ -287,6 +312,7 @@ app.whenReady().then(async () => {
     app.quit();
     return;
   }
+  await startMcp();
   createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -294,7 +320,7 @@ app.whenReady().then(async () => {
 });
 
 // Агент и фоновый Blender — отдельные процессы: закрыли приложение — гасим и их.
-app.on('before-quit', () => { try { server?.shutdown(); } catch { /* нечего */ } });
+app.on('before-quit', () => { try { server?.shutdown(); } catch { /* нечего */ } try { mcp?.stop(); } catch { /* нечего */ } });
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });

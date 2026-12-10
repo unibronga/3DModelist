@@ -74,6 +74,9 @@ export async function openSettings(focus) {
   // Раздел, открытый справа: тот, о котором спросили, иначе первый с бедой,
   // иначе «Интерфейс». Окно — меню разделов слева, а не полотно (владелец 08.10).
   let sec = SECTIONS.includes(focus) ? focus : SECTIONS.find((x) => trouble(x, h)) || 'ui';
+  // Доступ для Claude (MCP) — только в окне приложения: сервер живёт в оболочке.
+  let mcp = host?.mcp ? await host.mcp.state() : null;
+  if (sec === 'mcp' && !mcp) sec = 'ui';
 
   async function save(quiet = false) {
     const body = {
@@ -231,9 +234,44 @@ export async function openSettings(focus) {
           el('input', { class: 'input', style: 'max-width:120px', value: b.port, inputmode: 'numeric', oninput: (e) => { b.port = e.target.value; } }),
           el('p', { class: 'muted' }, t('bl.port.hint')))));
 
+    // ── доступ для Claude (MCP) ──
+    const mcpAct = (fn) => act(async () => { mcp = await fn(); });
+    const secMcp = mcp && el('section', { class: 'set', id: 'set-mcp' },
+      el('h3', {}, t('mcp.title')),
+      el('p', { class: 'muted' }, t('mcp.text')),
+      el('label', { class: 'check' },
+        el('input', { type: 'checkbox', checked: mcp.enabled, onchange: async (e) => { mcp = await host.mcp.update({ enabled: e.target.checked }); draw(); } }),
+        el('span', {}, t('mcp.enable'), el('div', { class: 'muted' }, t('mcp.enable.hint')))),
+      mcp.error ? line(false, t('mcp.error', { msg: mcp.error }))
+        : mcp.running ? line(true, t('mcp.running', { url: mcp.url })) : line(null, t('mcp.off')),
+      el('div', { class: 'field' },
+        el('div', { class: 'label' }, t('mcp.command')),
+        el('textarea', { class: 'textarea mcp-cmd', readonly: true, rows: 3, onclick: (e) => e.target.select() }, mcp.command),
+        el('div', { class: 'row' },
+          el('button', { class: 'btn', title: t('tip.mcpCopy'), onclick: async () => { await host.mcp.copy(mcp.command); toast(t('mcp.copied')); } }, t('mcp.copy')),
+          el('button', { class: 'btn ghost', title: t('tip.mcpNewKey'), onclick: mcpAct(() => host.mcp.newKey()) }, t('mcp.newKey'))),
+        el('p', { class: 'muted' }, t('mcp.command.hint'))),
+      el('div', { class: 'field' },
+        el('div', { class: 'label' }, t('mcp.folders')),
+        el('p', { class: 'muted' }, t('mcp.folders.hint')),
+        el('div', { class: 'mcp-folders' },
+          el('div', { class: 'mcp-folder fixed' }, el('span', { class: 'mf-path' }, mcp.workspace || '—'), el('span', { class: 'muted' }, t('mcp.folder.ws'))),
+          ...mcp.folders.map((f, i) => el('div', { class: 'mcp-folder' }, el('span', { class: 'mf-path' }, f),
+            el('button', {
+              class: 'icon-btn', title: t('tip.mcpRemoveFolder'),
+              onclick: mcpAct(() => host.mcp.update({ folders: mcp.folders.filter((_, j) => j !== i) })),
+            }, '✕')))),
+        el('button', {
+          class: 'btn', title: t('tip.mcpAddFolder'),
+          onclick: mcpAct(async () => {
+            const p = await host.mcp.pickFolder();
+            return p && !mcp.folders.includes(p) ? host.mcp.update({ folders: [...mcp.folders, p] }) : mcp;
+          }),
+        }, '＋ ' + t('mcp.folder.add'))));
+
     const todo = blockers(hs);
-    const body = { ui: secUi, ws: secWs, claude: secClaude, fal: secFal, blender: secBl }[sec];
-    const nav = el('nav', { class: 'set-nav' }, ...SECTIONS.map((x) => el('button', {
+    const body = { ui: secUi, ws: secWs, claude: secClaude, fal: secFal, blender: secBl, mcp: secMcp }[sec];
+    const nav = el('nav', { class: 'set-nav' }, ...SECTIONS.filter((x) => x !== 'mcp' || mcp).map((x) => el('button', {
       class: 'set-nav-btn' + (x === sec ? ' on' : ''), title: t('set.nav.' + x),
       onclick: () => { sec = x; draw(); },
     },
@@ -271,7 +309,7 @@ export async function openSettings(focus) {
   modal.hidden = false;
 }
 
-const SECTIONS = ['ui', 'ws', 'claude', 'fal', 'blender'];
+const SECTIONS = ['ui', 'ws', 'claude', 'fal', 'blender', 'mcp'];
 const svg = (d) => `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
 const NAV_ICONS = {
   ui: svg('<rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3"/>'),
@@ -279,6 +317,7 @@ const NAV_ICONS = {
   claude: svg('<path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M5.6 18.4l2.8-2.8M15.6 8.4l2.8-2.8"/>'),
   fal: svg('<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>'),
   blender: svg('<circle cx="13" cy="13" r="6"/><circle cx="13" cy="13" r="2"/><path d="M3 9l6 2M5 5l6 4"/>'),
+  mcp: svg('<path d="M9 7V3M15 7V3M7 7h10v4a5 5 0 0 1-10 0V7zM12 16v5"/>'),
 };
 // Раздел, где что-то мешает работать, — точка в меню. Генераторы и Blender
 // необязательны: без ключа и без Blender точки нет.

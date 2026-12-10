@@ -145,6 +145,7 @@ function createTask(body) {
       model: canModel(a.model) ? a.model : 'opus',
       effort: EFFORTS.includes(a.effort) ? a.effort : 'high',
       critic: a.critic === 'off' ? 'off' : (validModel(a.critic) ? a.critic : 'opus'),
+      autoSpec: a.autoSpec === true,      // спеку не подтверждать: агент показывает её и строит дальше
     },
     created_at: Date.now() / 1000,
     agent_state: 'idle',
@@ -396,6 +397,7 @@ async function api(req, res, url) {
           if (canModel(a.model)) x.agent.model = a.model;
           if (EFFORTS.includes(a.effort)) x.agent.effort = a.effort;
           if (a.critic === 'off' || validModel(a.critic)) x.agent.critic = a.critic;
+          if (typeof a.autoSpec === 'boolean') x.agent.autoSpec = a.autoSpec;
         }
         if (b.state === 'done' || b.state === 'open') x.state = b.state;
         // Путь можно сменить и у созданной задачи — пока агент не работает.

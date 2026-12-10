@@ -19,4 +19,12 @@ contextBridge.exposeInMainWorld('modelist', {
   setMenu: (menus) => ipcRenderer.send('page-menu', menus),
   onMenu: (cb) => ipcRenderer.on('menu', (_e, mi, ii) => cb(mi, ii)),
   onFullscreen: (cb) => ipcRenderer.on('fullscreen', (_e, on) => cb(on)),
+  // Доступ для Claude (MCP): включить, ключ, разрешённые папки — в «Настройках».
+  mcp: {
+    state: () => ipcRenderer.invoke('mcp-state'),
+    update: (patch) => ipcRenderer.invoke('mcp-update', patch),
+    newKey: () => ipcRenderer.invoke('mcp-new-key'),
+    copy: (s) => ipcRenderer.invoke('mcp-copy', s),
+    pickFolder: () => ipcRenderer.invoke('mcp-pick-folder'),
+  },
 });

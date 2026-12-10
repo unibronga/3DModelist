@@ -58,7 +58,8 @@ reference from four angles, and export to `.blend` + GLB.
   they don't.
 - **The chat** with the agent on the right, under the task's name and a plain
   status ("Agent is working…", "Waiting for your reply"). The agent stops at the
-  spec and waits for your "ok", then keeps going until you say stop. How the
+  spec and waits for your "ok" (or, with **Skip spec approval** ticked, just
+  shows it and goes on), then keeps going until you say stop. How the
   model is built (agent or generator, which models) folds into one line above
   the chat; the spec, the agent's frames and **Delete task** are in the task's
   ⋯ menu (deleted tasks go to the Trash; finished files stay).
@@ -220,14 +221,42 @@ page (three.js) ──► local server (Node, no deps) ──► claude -p   ←
   `ANTHROPIC_API_KEY` or proxy variable from your terminal cannot silently
   change who pays.
 
+## Control from another Claude session (MCP)
+
+Another Claude Code session — say, the one working on your game — can drive
+the open window: create tasks, enter the brief and references, start the
+agent, wait, look at the result and export it into the game folder. Every
+action happens in the visible window (fields fill, buttons get pressed), so
+you can watch and take over at any moment; the line under Blender in the left
+column says when Claude is connected and what it is doing.
+
+1. **Settings ▸ Claude access**: tick **Turn on Claude access**. The server
+   listens on `127.0.0.1:5291` only and needs the key.
+2. Add the folders Claude may read references from and export into (the
+   workspace is always allowed).
+3. Press **Copy** and run the line in Terminal in the other project's folder:
+
+   ```bash
+   claude mcp add --transport http 3dmodelist http://127.0.0.1:5291/mcp --header "Authorization: Bearer <key>"
+   ```
+
+Tools: `get_state`, `list_tasks`, `list_models`, `open_task`, `open_model`,
+`new_task`, `fill_task_form`, `add_references`, `start_task`, `send_message`,
+`approve_spec`, `stop_task`, `wait_for_task`, `get_messages`, `get_spec`,
+`screenshot_window`, `screenshot_viewport`, `export_model`, `mark_done`,
+`delete_task` (only with `confirm: true`), `blender_status`. The paid
+generator, animation, "Improve model" and the Painter bridge are not exposed.
+Test: `node tests/mcp-chain.mjs` (own temp folder, a stand-in agent).
+
 ## Project layout
 
 ```
 server/        local server: tasks, agent runner, live model versions, fal.ai, Blender, settings
 src/           the page: viewer (three.js), marks, task form, chat, settings
-electron/      desktop shell — starts the server and shows its page
+electron/      desktop shell — starts the server and shows its page; MCP server (mcp.cjs)
 kit/           pipeline kit copied into a workspace
-scripts/       icon preparation
+scripts/       icon preparation, dictionary check
+tests/         MCP chain test with a stand-in agent
 build/         app icon
 ```
 

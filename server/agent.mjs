@@ -54,7 +54,13 @@ function claudeBin() {
 
 const LANG_NAMES = { ru: 'русский', en: 'English', de: 'Deutsch', fr: 'français', nl: 'Nederlands', es: 'español', uk: 'українська' };
 
-function systemPrompt() {
+// Ворота спеки снимает галка «Без подтверждения спеки» у задачи. Генератор без
+// результата всё равно ждёт человека: его запускают кнопкой.
+function autoSpec(task) {
+  return task.agent?.autoSpec === true && !(task.route === 'generator' && !task.gen?.files?.length);
+}
+
+function systemPrompt(task) {
   const ui = LANG_NAMES[settings().ui?.lang] || 'English';
   const lang = `Язык ответов: тот, на котором пишет человек (описание задачи, его сообщения). Пока человек
 ничего не написал своими словами — язык его интерфейса: ${ui}. Служебные строки задачи ниже — по-русски,
@@ -65,8 +71,13 @@ function systemPrompt() {
 которые ты пишешь в renders/<папка>/; модели — файлы в out/<папка>/.
 Правила студии (сверх CLAUDE.md рабочей папки):
 - Табло этапов уже открыто на эту задачу: tools/pipe task НЕ вызывать, только start/done/skip.
-- Ворота спеки: покажи спеку коротко и ЗАКОНЧИ ход. Человек ответит в студии («ок» или правки).
-  Так же заканчивай ход на любом вопросе к человеку — не жди в цикле.
+${autoSpec(task)
+    ? `- Ворота спеки СНЯТЫ человеком для этой задачи (галка «Без подтверждения спеки»; это сильнее
+  ворот в CLAUDE.md и скилах): спеку положи в файл, покажи коротко одним сообщением и СРАЗУ иди
+  дальше по этапам, «ок» не жди. Ход заканчивай только на настоящем вопросе к человеку (нет
+  референса, задача противоречит сама себе) — не жди в цикле.`
+    : `- Ворота спеки: покажи спеку коротко и ЗАКОНЧИ ход. Человек ответит в студии («ок» или правки).
+  Так же заканчивай ход на любом вопросе к человеку — не жди в цикле.`}
 - Платную генерацию (fal) сам не запускай: её запускает человек кнопкой в студии. Считаешь,
   что нужен генератор, — скажи об этом и закончи ход.
 - Кадры по ходу сохраняй в renders/<папка>/ — студия показывает их сразу.
@@ -130,8 +141,10 @@ export function firstPrompt(task) {
   lines.push(c && c !== 'off'
     ? `Перед сдачей — агент blender-critic (модель ${c}).`
     : 'Критик перед сдачей не нужен — человек выключил.');
-  lines.push('Начни с этапа 0 (скил blender-reference): спеку положи в refs/' + task.slug +
-    '/spec.md, покажи её коротко и закончи ход.');
+  lines.push('Начни с этапа 0 (скил blender-reference): спеку положи в refs/' + task.slug + '/spec.md' +
+    (autoSpec(task)
+      ? ', покажи её коротко и сразу продолжай работу до выдачи — подтверждать спеку человек не будет.'
+      : ', покажи её коротко и закончи ход.'));
   return lines.filter(Boolean).join('\n');
 }
 
@@ -154,7 +167,7 @@ export function runTurn(id, message) {
     '--model', a.model || 'opus',
     '--effort', a.effort || 'high',
     '--permission-mode', 'auto',
-    '--append-system-prompt', systemPrompt(),
+    '--append-system-prompt', systemPrompt(task),
     '--allowedTools', 'Read', 'Glob', 'Grep', 'Edit', 'Write', 'Skill', 'Agent',
     'Bash(tools/bl:*)', 'Bash(tools/pipe:*)', 'Bash(python3 scripts/audit.py:*)',
     '--disallowedTools', 'Artifact', 'ArtifactComments', 'ArtifactData',

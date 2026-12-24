@@ -25,6 +25,7 @@ import * as workspace from './workspace.mjs';
 import * as blender from './blender.mjs';
 import * as anim from './anim.mjs';
 import * as painter from './painter.mjs';
+import * as imports from './import.mjs';
 import { account, dropAccountCache } from './account.mjs';
 import { listVersions, liveDir } from './live.mjs';
 import { runFix, undoFix, dropFix, saveFix } from './fix.mjs';
@@ -258,19 +259,32 @@ async function api(req, res, url) {
     if (parts[1] === 'library' || parts[1] === 'refs' || (parts[1] === 'tasks' && !parts[2] && m === 'GET')) return send(res, 200, []);
     return send(res, 412, errBody(new UserError('noWorkspace')));
   }
-  if (parts[1] === 'library' && m === 'GET') return send(res, 200, library());
+  if (parts[1] === 'library' && !parts[2] && m === 'GET') return send(res, 200, library());
   // Готовую модель — в Корзину macOS (оттуда её можно вернуть).
   if (parts[1] === 'library' && parts[3] === 'trash' && m === 'POST') {
     const r = trashModel(decodeURIComponent(parts[2] || ''));
     return r.ok ? send(res, 200, r) : send(res, 400, errBody(new UserError(r.code)));
   }
+  // Файл с диска: новой готовой моделью или вместо файла модели (та же сетка).
+  if (parts[1] === 'files' && m === 'POST') {
+    try {
+      const b = await readBody(req, 60e6);
+      if (parts[2] === 'open') return send(res, 200, await imports.openFile(b));
+      if (parts[2] === 'replace') return send(res, 200, await imports.replaceWithFile(b.model, b.path));
+      if (parts[2] === 'restore') return send(res, 200, await imports.restoreFromFile(b.model, b.restore));
+    } catch (e) {
+      return send(res, 400, errBody(e.code ? e : new UserError('modelFileFail', { msg: e.message })));
+    }
+  }
+  if (parts[1] === 'library' && parts[3] === 'facts' && m === 'GET') return send(res, 200, imports.modelFacts(decodeURIComponent(parts[2])));
   if (parts[1] === 'refs' && m === 'GET') return send(res, 200, refsTree());
   // Проект 3DPainter: открыть как готовую модель, сохранить со скелетом и движениями.
   if (parts[1] === 'painter') {
     try {
-      if (parts[2] === 'name' && m === 'POST') { const b = await readBody(req); return send(res, 200, { name: painter.nameFor(b.file, b.source) }); }
+      if (parts[2] === 'name' && m === 'POST') { const b = await readBody(req); return send(res, 200, { name: painter.nameFor(b.file, b.source, b) }); }
       if (parts[2] === 'open' && m === 'POST') return send(res, 200, await painter.importPaint(await readBody(req, 600e6)));
       const name = decodeURIComponent(parts[3] || '');
+      if (parts[2] === 'replace' && m === 'POST') return send(res, 200, await painter.replaceWithPaint(name, await readBody(req, 600e6)));
       if (parts[2] === 'model' && !parts[4] && m === 'GET') return send(res, 200, painter.info(name));
       if (parts[2] === 'model' && parts[4] === 'save' && m === 'POST') return send(res, 200, painter.savePaint(name, await readBody(req, 600e6)));
       if (parts[2] === 'model' && parts[4] === 'saved' && m === 'POST') return send(res, 200, painter.noteSaved(name, (await readBody(req)).path));
@@ -326,7 +340,7 @@ async function api(req, res, url) {
     const st = fs.statSync(src);
     // Скорость кадров — у выгрузки движений: Blender должен считать кадры так же.
     const fps = [12, 24, 25, 30, 60].includes(Number(url.searchParams.get('fps'))) ? Number(url.searchParams.get('fps')) : null;
-    const dir = path.join(ROOT, 'runs', 'export', `${name}_${Math.round(st.mtimeMs)}${fps ? '_' + fps : ''}`);
+    const dir = path.join(ROOT, 'runs', 'export', `${name}_${Math.round(st.mtimeMs)}${fps ? '_' + fps : ''}${fmt === 'fbx' ? '_v2' : ''}`);   // v2: FBX с текстурой внутри
     fs.mkdirSync(dir, { recursive: true });
     const dst = path.join(dir, `${name}.${fmt}`);
     try {

@@ -153,6 +153,11 @@ try {
   ok(r.data.finished && r.data.ok, 'wait_for_animator', r.data);
   if (from) ok(r.data.joins?.some((j) => j.frame === 0 && j.same_pose_as === from.name && j.at_frame === from.f), 'стык с названным движением — точный', r.data.joins);
   ok(r.data.hips_moved_cm > 0, 'таз поднят из-под пола', r.data.hips_moved_cm);
+  {
+    const c = r.data.self_check;
+    ok(c && c.sides?.length === 6 && ['left_armpit', 'right_armpit', 'neck', 'belt_front', 'groin'].every((x) => c.close_ups?.includes(x)), 'self_check: шесть сторон и крупные места', c);
+    ok(c?.found?.some((x) => x.place === 'left_armpit') && Array.isArray(c?.holes_left), 'self_check: что нашёл агент и замер изнанки', c);
+  }
   // Кадр стыка — чужая поза: её пол зависит от того движения.
   const clip = fs.readdirSync(path.join(WS, 'anim', MODEL, 'clips')).map((f) => JSON.parse(fs.readFileSync(path.join(WS, 'anim', MODEL, 'clips', f), 'utf8'))).find((c) => c.name === 'тест_присед');
   const lows = soleLow(skinMesh(path.join(WS, 'anim', MODEL, 'skin.glb')), clip);

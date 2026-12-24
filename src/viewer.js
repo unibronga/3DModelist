@@ -21,7 +21,11 @@ const BLACK = new THREE.Color(0x000000);
 // Ракурсы — как в листе агента (peek): спереди = камера со стороны -Y Blender,
 // то есть +Z в координатах окна; справа = +X; 3/4 — азимут 35°, высота 18°.
 const VIEWS = {
-  front: [0, 4], q34: [35, 18], right: [90, 4], back: [180, 10], left: [-90, 4], top: [0, 89],
+  front: [0, 4], q34: [35, 18], right: [90, 4], back: [180, 10], left: [-90, 4], top: [0, 89], bottom: [0, -89],
+};
+const dirOf = (az, el) => {
+  const [a, e] = [az, el].map(THREE.MathUtils.degToRad);
+  return new THREE.Vector3(Math.sin(a) * Math.cos(e), Math.sin(e), Math.cos(a) * Math.cos(e));
 };
 
 export class Viewer {
@@ -303,8 +307,7 @@ export class Viewer {
   // Ракурс как в листе агента: камера смотрит на центр модели с той же дали.
   setView(name) {
     if (!this.root || !VIEWS[name]) return;
-    const [az, el] = VIEWS[name].map(THREE.MathUtils.degToRad);
-    const dir = new THREE.Vector3(Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el));
+    const dir = dirOf(...VIEWS[name]);
     const box = new THREE.Box3().setFromObject(this.root);
     const sphere = box.getBoundingSphere(new THREE.Sphere());
     const dist = sphere.radius / Math.sin(THREE.MathUtils.degToRad(this.camera.fov / 2)) * 1.05;
@@ -521,6 +524,107 @@ export class Viewer {
     return c.toDataURL('image/png');
   }
 
+  hasTexture() { let has = false; this.root?.traverse((o) => { if (o.userData.orig?.some((m) => m.map)) has = true; }); return has; }
+
+  // Габариты модели в позе, в которой она стоит сейчас (у three.js они
+  // запоминаются по первой позе — поднятые руки уходили за край кадра).
+  poseBox() {
+    const box = new THREE.Box3();
+    this.root.updateMatrixWorld(true);
+    this.root.traverse((o) => {
+      if (!o.isMesh || !o.visible) return;
+      if (o.isSkinnedMesh) {
+        const was = o.boundingBox;
+        o.skeleton.update();
+        o.boundingBox = null;
+        o.computeBoundingBox();
+        box.union(o.boundingBox.clone().applyMatrix4(o.matrixWorld));
+        o.boundingBox = was;                       // рост модели считают по позе покоя
+      } else box.expandByObject(o);
+    });
+    return box;
+  }
+
+  /**
+   * Отдельный кадр — не снимок окна: своя камера, свой размер (до 2048),
+   * свой режим. Окно остаётся как было.
+   *   view — ракурс из VIEWS, orbit {yaw, pitch} — любой, градусы; без них —
+   *   направление, с которого смотрят сейчас. box — что взять в кадр (мир),
+   *   margin — запас вокруг, метры. backfaces — изнанка граней ярким цветом.
+   */
+  frame({ view = null, orbit = null, box = null, margin = 0, width = 1000, height = 1000, mode = null, backfaces = false, bg = '#2b3139', before = null } = {}) {
+    const r = this.renderer;
+    const el = orbit ? orbit.pitch : view ? VIEWS[view][1] : null;
+    const dir = orbit ? dirOf(orbit.yaw, Math.max(-89.9, Math.min(89.9, orbit.pitch))) : view ? dirOf(...VIEWS[view])
+      : this.camera.position.clone().sub(this.controls.target).normalize();
+    const b = (box || this.poseBox()).clone().expandByScalar(margin);
+    const c = b.getCenter(new THREE.Vector3());
+    const cam = new THREE.PerspectiveCamera(this.camera.fov, width / height, 0.01, 1000);
+    cam.position.copy(c).add(dir);
+    cam.lookAt(c);
+    cam.updateMatrixWorld();
+    // Дальность — чтобы все углы коробки вошли и по ширине, и по высоте.
+    const X = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 0), Y = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 1);
+    const tv = Math.tan(THREE.MathUtils.degToRad(cam.fov / 2)), th = tv * cam.aspect;
+    let dist = 0;
+    for (let i = 0; i < 8; i++) {
+      const p = new THREE.Vector3(i & 1 ? b.max.x : b.min.x, i & 2 ? b.max.y : b.min.y, i & 4 ? b.max.z : b.min.z).sub(c);
+      dist = Math.max(dist, p.dot(dir) + Math.max(Math.abs(p.dot(X)) / th, Math.abs(p.dot(Y)) / tv));
+    }
+    dist = Math.max(dist * 1.04, 0.02);
+    cam.position.copy(c).addScaledVector(dir, dist);
+    cam.near = dist / 200;
+    cam.far = dist * 50 + this.span * 10;
+    cam.updateProjectionMatrix();
+    cam.updateMatrixWorld();
+
+    const keep = { camera: this.camera, mode: this.mode, hovered: this.hovered, picked: this.picked, xray: this.xray, ground: this.ground.visible, grid: this.grid?.visible, human: this.human?.visible, sky: this.hemi.groundColor.clone() };
+    const own = [];
+    try {
+      this.camera = cam;
+      this.hovered = this.picked = null;
+      this.xray = false;
+      this.mode = mode || this.mode;
+      this.apply();
+      // Снизу пол и сетка закрыли бы модель, человек рядом — лишний.
+      const below = (el ?? THREE.MathUtils.radToDeg(Math.asin(dir.y))) < 0;
+      if (below) { this.ground.visible = false; if (this.grid) this.grid.visible = false; this.hemi.groundColor.set(0xffffff); }   // свет сверху — низ был бы чёрным
+      if (this.human) this.human.visible = false;
+      this.root.traverse((o) => {
+        if (!o.isMesh || !o.userData.orig) return;
+        if (this.mode === 'wire' && o.isSkinnedMesh) { poseWire(o); o.userData.wire.visible = true; }
+        if (backfaces && this.mode !== 'normals') { own.push([o, o.material]); o.material = Array.isArray(o.material) ? o.material.map(inside) : inside(o.material); }
+      });
+      // Мелкий кадр рисуем крупнее и уменьшаем: иначе по краям граней видны
+      // светлые линии — текстура при сильном уменьшении берёт цвет пустых мест развёртки.
+      const k = Math.max(1, Math.min(4, Math.ceil(1600 / Math.max(width, height))));
+      r.setPixelRatio(1);
+      r.setSize(width * k, height * k, false);
+      before?.();
+      r.render(this.scene, cam);
+      const cv = document.createElement('canvas');
+      cv.width = width;
+      cv.height = height;
+      const g = cv.getContext('2d');
+      g.fillStyle = bg;
+      g.fillRect(0, 0, width, height);
+      g.imageSmoothingQuality = 'high';
+      g.drawImage(r.domElement, 0, 0, width, height);
+      return cv;
+    } finally {
+      for (const [o, m] of own) { [].concat(o.material).forEach((x) => x.dispose()); o.material = m; }
+      Object.assign(this, { camera: keep.camera, mode: keep.mode, hovered: keep.hovered, picked: keep.picked, xray: keep.xray });
+      this.ground.visible = keep.ground;
+      this.hemi.groundColor.copy(keep.sky);
+      if (this.grid) this.grid.visible = keep.grid;
+      if (this.human) this.human.visible = keep.human;
+      this.apply();
+      r.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      this.resize();
+      r.render(this.scene, this.camera);           // чтобы окно не мигнуло чужим кадром
+    }
+  }
+
   setMode(mode) { this.hovered = null; this.mode = mode; this.apply(); }
   // Рентген: модель полупрозрачная — видно скелет внутри (пока его строят).
   setXray(on) { if (this.xray === !!on) return; this.xray = !!on; this.apply(); }
@@ -548,6 +652,36 @@ export class Viewer {
 
 function triCount(g) {
   return g.index ? g.index.count / 3 : g.attributes.position.count / 3;
+}
+
+// Рёбра модели с костями: линии костей не слушаются, поэтому перед кадром
+// переставляем их концы туда, где вершины стоят в этой позе.
+function poseWire(o) {
+  const pos = o.userData.wire.geometry.attributes.position;
+  let who = o.userData.wireOf;
+  if (!who) {
+    const P = o.geometry.attributes.position;
+    const key = (a, i) => `${a.getX(i).toFixed(5)},${a.getY(i).toFixed(5)},${a.getZ(i).toFixed(5)}`;
+    const at = new Map();
+    for (let i = 0; i < P.count; i++) { const k = key(P, i); if (!at.has(k)) at.set(k, i); }
+    who = o.userData.wireOf = Int32Array.from({ length: pos.count }, (_, i) => at.get(key(pos, i)) ?? 0);
+  }
+  const v = new THREE.Vector3();
+  for (let i = 0; i < who.length; i++) { o.getVertexPosition(who[i], v); pos.setXYZ(i, v.x, v.y, v.z); }
+  pos.needsUpdate = true;
+  o.userData.wire.frustumCulled = false;
+}
+
+// Тот же материал, но изнанка граней — чистый пурпурный: щель между слоями
+// одежды и вывернутая грань видны сразу.
+function inside(m) {
+  const n = m.clone();
+  n.side = THREE.DoubleSide;
+  n.onBeforeCompile = (sh) => {
+    sh.fragmentShader = sh.fragmentShader.replace('#include <dithering_fragment>',
+      '#include <dithering_fragment>\n  if (!gl_FrontFacing) gl_FragColor = vec4(1.0, 0.0, 1.0, 1.0);');
+  };
+  return n;
 }
 
 // Любой материал → матовый Lambert с тем же цветом и картой.

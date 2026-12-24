@@ -8,7 +8,7 @@
 import fs from 'node:fs';
 
 // ── кватернионы [x, y, z, w] и матрицы 4×4 (по столбцам, как в glTF) ────────
-const qnorm = (q) => { const l = Math.hypot(...q) || 1; return q.map((v) => v / l); };
+export const qnorm = (q) => { const l = Math.hypot(...q) || 1; return q.map((v) => v / l); };
 function slerp(a, b, t) {
   let [bx, by, bz, bw] = b;
   let cos = a[0] * bx + a[1] * by + a[2] * bz + a[3] * bw;
@@ -49,7 +49,7 @@ export function readGlb(file) {
   const bin = buf.subarray(20 + len + 8, 20 + len + 8 + buf.readUInt32LE(20 + len));
   return { json, bin };
 }
-function writeGlb(file, json, bin) {
+export function writeGlb(file, json, bin) {
   let text = Buffer.from(JSON.stringify(json), 'utf8');
   text = Buffer.concat([text, Buffer.alloc((4 - (text.length % 4)) % 4, 0x20)]);
   const b = Buffer.concat([bin, Buffer.alloc((4 - (bin.length % 4)) % 4, 0)]);
@@ -124,7 +124,7 @@ export function worlds(sk, clip = null, f = 0) {
 // ── сетка в позе: вершины привязанной модели в любой кадр ───────────────────
 const COMP = { 5120: [Int8Array, 1], 5121: [Uint8Array, 1], 5122: [Int16Array, 2], 5123: [Uint16Array, 2], 5125: [Uint32Array, 4], 5126: [Float32Array, 4] };
 const WIDTH = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 };
-function readAcc(json, bin, i) {
+export function readAcc(json, bin, i) {
   const a = json.accessors[i];
   const v = json.bufferViews[a.bufferView];
   const [T, size] = COMP[a.componentType];

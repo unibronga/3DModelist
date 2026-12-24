@@ -258,6 +258,15 @@ in metres or in screenshot pixels), `bind_skeleton`, `bend_check`,
 `screenshot_motion`, `motion_sheet`, `export_animation` (GLB, FBX, .blend into
 a folder), `save_to_painter`.
 
+Models from disk, without file dialogs: `open_model_file` (.glb, .gltf, .fbx,
+.obj), `open_from_painter` (a painted 3DPainter project; `save_to_painter`
+without a folder then writes back into it) and `replace_model_file` — a new
+version of the same mesh, for example now painted, keeps its skeleton, binding
+and motions; a different mesh is refused with a report. Pictures of a motion
+can be taken from any side including below, close up on a bone or a box, up to
+2048 px, and with back faces in magenta. The motion agent looks at the same
+views before it answers; `wait_for_animator` returns that as `self_check`.
+
 `fill_task_form` also fills the whole paid generator form and returns the
 price, but the paid button is pressed only by you, in the window. "Improve
 model", drawing bones one by one and editing single keys are not exposed.

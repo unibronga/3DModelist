@@ -55,13 +55,14 @@ export function library() {
 
 // Убрать модель в Корзину macOS: out/<имя>, models/<имя>.blend(1), renders/<имя>.
 // Скрипт сцены и референсы остаются — по ним модель можно собрать снова.
-export function trashModel(name) {
+// anim — вместе со скелетом и движениями: на это имя кладут другую модель.
+export function trashModel(name, { anim = false } = {}) {
   const ROOT = ws();
-  if (!/^[\w.-]+$/.test(name) || !fs.existsSync(path.join(ROOT, 'out', name))) return { ok: false, code: 'noModel' };
-  const trash = path.join(os.homedir(), '.Trash');
+  if (!/^[\w.-]+$/.test(name) || !(fs.existsSync(path.join(ROOT, 'out', name)) || (anim && fs.existsSync(path.join(ROOT, 'anim', name))))) return { ok: false, code: 'noModel' };
+  const trash = process.env.MODELIST_TRASH || path.join(os.homedir(), '.Trash');     // своя Корзина — для проверок
   if (process.platform !== 'darwin' || !fs.existsSync(trash)) return { ok: false, code: 'trashUnsupported' };
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
-  const parts = [`out/${name}`, `models/${name}.blend`, `models/${name}.blend1`, `renders/${name}`]
+  const parts = [`out/${name}`, `models/${name}.blend`, `models/${name}.blend1`, `renders/${name}`, ...(anim ? [`anim/${name}`] : [])]
     .filter((rel) => fs.existsSync(path.join(ROOT, rel)));
   const moved = [];
   for (const rel of parts) {

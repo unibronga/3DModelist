@@ -117,14 +117,25 @@ elif ext == 'fbx':
     bpy.ops.import_scene.fbx(filepath=src)
 elif ext == 'obj':
     bpy.ops.wm.obj_import(filepath=src)
+# Импорт glTF кладёт рядом со скелетом сферу — фигуру костей. В файл она
+# уходить не должна: в FBX человек получал лишний шар в два метра.
+shapes = {pb.custom_shape for o in bpy.data.objects if o.type == 'ARMATURE' for pb in o.pose.bones if pb.custom_shape}
+for o in bpy.data.objects:
+    if o.type == 'ARMATURE':
+        for pb in o.pose.bones:
+            pb.custom_shape = None
+for o in shapes:
+    bpy.data.objects.remove(o, do_unlink=True)
 out = dst.rsplit('.', 1)[1].lower()
 if out == 'glb':
     bpy.ops.export_scene.gltf(filepath=dst, export_format='GLB')
 elif out == 'fbx':
     # Без лишних «концевых» костей (Unity и Unreal их не ждут); каждое
-    # движение — отдельный дубль (take) со своим именем.
+    # движение — отдельный дубль (take) со своим именем. Текстура — внутри
+    # файла (отдельной картинки рядом нет), кадры — без упрощения.
     bpy.ops.export_scene.fbx(filepath=dst, add_leaf_bones=False, bake_anim_use_all_actions=True,
-                             bake_anim_use_nla_strips=False)
+                             bake_anim_use_nla_strips=False, bake_anim_simplify_factor=0.0,
+                             path_mode='COPY', embed_textures=True)
 elif out == 'obj':
     bpy.ops.wm.obj_export(filepath=dst)
 elif out == 'blend':

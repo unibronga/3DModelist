@@ -16,7 +16,8 @@ import { ViewCube } from './viewcube.js';
 import { initTooltips } from './tooltip.js';
 import { Tools } from './tools.js';
 import { Fixer } from './fix.js';
-import { paintToGlb, paintModelWithRig, isPaint, toBase64 } from './painter.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { paintToGlb, paintModelWithRig, rigFromModel, isPaint, toBase64 } from './painter.js';
 import { installMcp } from './mcp.js';
 
 // Короткий markdown агента: абзацы, списки, **жирный**, `код`, пути проекта — ссылками.
@@ -1627,27 +1628,47 @@ if (host?.frame === 'mac' && host.setMenu) {
 // Слои сводит страница (src/painter.js), модель кладёт сервер (server/painter.mjs).
 async function openPaint(f) {
   if (!f || paintBusy) return;
-  paintBusy = 'open';
-  toast(t('paint.opening', { name: f.name }));
   try {
-    const bytes = new Uint8Array(await f.arrayBuffer());
-    const source = host?.pathOf?.(f) || null;
-    const { name } = await api('/painter/name', { method: 'POST', body: { file: f.name, source } });
-    const r = await paintToGlb(bytes, name);
-    const res = await api('/painter/open', { method: 'POST', body: {
-      file: f.name, source, paint: source ? undefined : toBase64(bytes), glb: toBase64(r.glb),
-      extras: r.extras.map((x) => ({ name: x.name, data: toBase64(x.bytes) })),
-      // Скелет и движения из файла — сервер возьмёт их, если своих у модели нет.
-      restore: r.restore && { ...r.restore, packs: [{ id: 'p' + Date.now().toString(36), name: t('anim.pack.n', { n: 1 }) }] },
-    } });
-    await refreshLibrary();
+    const res = await openPaintBytes(new Uint8Array(await f.arrayBuffer()), { file: f.name, source: host?.pathOf?.(f) || null });
     if (S.libSel === res.name && S.libTab === 'anim') animator.close();
     await selectLibrary(res.name);
     toast(res.restored ? t('paint.restored', { name: res.name, n: res.clips }) : t(res.rebound ? 'paint.openedAnim' : 'paint.opened', { name: res.name }));
   } catch (e) {
     toast(errText(e), true);
   }
-  paintBusy = null;
+}
+
+// Свести слои проекта и отдать серверу: новой готовой моделью (name — своё имя,
+// replace — вместо прежней с этим именем) или новой покраской модели into.
+async function openPaintBytes(bytes, { file, source = null, name = null, replace = false, into = null }) {
+  if (paintBusy) throw Object.assign(new Error('busy'), { code: 'animBusy' });
+  paintBusy = 'open';
+  toast(t('paint.opening', { name: file }));
+  try {
+    const to = into || (await api('/painter/name', { method: 'POST', body: { file, source, name, replace } })).name;
+    const r = await paintToGlb(bytes, to);
+    const body = {
+      file, source, paint: toBase64(bytes), glb: toBase64(r.glb),
+      extras: r.extras.map((x) => ({ name: x.name, data: toBase64(x.bytes) })),
+    };
+    const res = into ? await api(`/painter/replace/${encodeURIComponent(into)}`, { method: 'POST', body })
+      : await api('/painter/open', { method: 'POST', body: { ...body, name, replace,
+        // Скелет и движения из файла — сервер возьмёт их, если своих у модели нет.
+        restore: r.restore && { ...r.restore, packs: firstPack() } } });
+    await refreshLibrary();
+    return res;
+  } finally {
+    paintBusy = null;
+  }
+}
+const firstPack = () => [{ id: 'p' + Date.now().toString(36), name: t('anim.pack.n', { n: 1 }) }];
+
+// Скелет и движения из самого файла готовой модели (GLB с костями).
+async function restoreData(name) {
+  await refreshLibrary();
+  const m = S.library.find((x) => x.name === name);
+  const data = rigFromModel(await new GLTFLoader().loadAsync(fileUrl(libMain(m).path) + '?v=' + Date.now()));
+  return data && { ...data, packs: firstPack() };
 }
 
 // Проект 3DPainter со скелетом и движениями — в out/<модель>/; дальше его
@@ -1781,7 +1802,7 @@ async function boot() {
 installMcp({
   S, H, viewer, blockers, openSettings, evText, toolText, freshDraft, libMain, setViewMode,
   selectTask, selectLibrary, refreshTask, refreshTasks, refreshLibrary, renderPanel,
-  animator, setLibTab, genMeta, genPrice, paintProject,
+  animator, setLibTab, genMeta, genPrice, paintProject, openPaintBytes, restoreData,
 });
 
 boot().catch((e) => toast('3DModelist: ' + errText(e), true));

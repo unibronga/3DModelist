@@ -9,10 +9,12 @@
 //
 // Ответы — по-английски: их читает другая сессия Claude, не человек.
 
+import * as THREE from 'three';
 import { $, api, toast, fileUrl, base, errText } from './ui.js';
 import { t } from './i18n.js';
 import { exportName } from './anim-clip.js';
 
+const fromBase64 = (s) => Uint8Array.from(atob(s), (ch) => ch.charCodeAt(0));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const FAMILIES = ['fable', 'opus', 'sonnet', 'haiku'];
 const STAGE_NAMES = { 0: 'spec', 1: 'form', 2: 'materials', 3: 'review', 5: 'delivery' };
@@ -24,10 +26,19 @@ const ACT = {
   screenshot_window: 'shot', screenshot_viewport: 'shot', export_model: 'export', mark_done: 'done', delete_task: 'delete',
   open_animation: 'anim', list_motions: 'anim', get_motion_messages: 'anim', bend_check: 'anim', screenshot_motion: 'shot', motion_sheet: 'shot',
   build_skeleton: 'rig', bind_skeleton: 'bind', create_motion: 'motion', delete_motion: 'motion',
+  open_model_file: 'file', open_from_painter: 'file', replace_model_file: 'replace',
   ask_animator: 'ask', wait_for_animator: 'askWait', stop_animator: 'stop', export_animation: 'export', save_to_painter: 'paint',
 };
+// Отказы, после которых Claude должен знать, что делать дальше.
+const SAY = {
+  modelExists: (p) => `A finished model named ${p.name} already exists. Pass another name, or replace:true (the old model with its skeleton and motions goes to the Trash). For a new version of the same mesh use replace_model_file.`,
+  badModelName: (p) => `Bad model name: ${p.name}. Use latin letters, digits, "_", "-" and "." (60 at most).`,
+  modelFileBad: (p) => `Not a readable model file: ${p.file}. Expected .glb, .gltf, .fbx or .obj.`,
+  modelFileFail: (p) => `The file was not opened: ${p.msg}`,
+};
 const POINTS = ['chin', 'wrist', 'elbow', 'knee', 'groin'];
-const SIDES = ['front', 'q34', 'right', 'back', 'left', 'top'];
+const SIDES = ['front', 'q34', 'right', 'back', 'left', 'top', 'bottom'];
+const SHOT_MODES = ['material', 'clay', 'wire'];
 
 export function installMcp(c) {
   const { S, H } = c;
@@ -258,18 +269,82 @@ export function installMcp(c) {
       stretch_warnings: bad.map((x) => ({ motion: x.name, ...x.stretch })),
     };
   }
-  // Кадр без костей поверх модели: видно саму модель.
-  async function animShot({ side, bones = false } = {}) {
-    if (side) c.viewer.setView(side);
+  // Камера и вид кадра — общие для снимков анимации. Проверяем до съёмки.
+  function shotOptions({ view: side, orbit, focus, width, height, mode, backfaces }) {
+    if (side != null && !SIDES.includes(side)) throw new Error(`view must be one of: ${SIDES.join(', ')}.`);
+    if (orbit != null && !(Number.isFinite(orbit.yaw ?? 0) && Number.isFinite(orbit.pitch ?? 0))) throw new Error('orbit must be {yaw, pitch} in degrees.');
+    if (orbit != null && side != null) throw new Error('Pass view or orbit, not both.');
+    if (mode != null && !SHOT_MODES.includes(mode)) throw new Error(`mode must be one of: ${SHOT_MODES.join(', ')}.`);
+    if (backfaces != null && backfaces !== 'magenta') throw new Error('backfaces must be "magenta".');
+    for (const [k, v] of [['width', width], ['height', height]]) if (v != null && !(Number.isInteger(v) && v >= 64 && v <= 2048)) throw new Error(`${k} must be an integer 64–2048.`);
+    if (focus != null) {
+      if (!focus.bone === !focus.box) throw new Error('focus must have exactly one of bone or box.');
+      if (focus.bone && !A.bone(focus.bone)) throw new Error(`No bone ${focus.bone}. Bones: ${A.bones.map((x) => x.name).join(', ')}.`);
+      const v3 = (v) => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite);
+      if (focus.box && !(v3(focus.box.min) && v3(focus.box.max) && focus.box.min.every((x, i) => x < focus.box.max[i]))) throw new Error('focus.box must be {min:[x,y,z], max:[x,y,z]} in metres, min below max.');
+      if (focus.margin != null && !(focus.margin >= 0 && focus.margin <= 10)) throw new Error('focus.margin must be 0–10 metres.');
+    }
+    return {
+      view: side ?? null, orbit: orbit ? { yaw: orbit.yaw ?? 0, pitch: orbit.pitch ?? 0 } : null,
+      mode: mode || (c.viewer.hasTexture() ? 'material' : SHOT_MODES.includes(c.viewer.mode) ? c.viewer.mode : 'material'),
+      backfaces: backfaces === 'magenta', margin: focus?.margin ?? 0,
+    };
+  }
+  // Что взять в кадр: место вокруг начала кости (размер — от роста), коробку в
+  // метрах модели или всю модель (null) — в позе, что стоит сейчас.
+  function focusBox(focus) {
+    if (!focus) return null;
+    if (focus.bone) {
+      const p = A.bone(focus.bone).getWorldPosition(new THREE.Vector3());
+      const r = (A.localBox().max[1] - A.localBox().min[1]) * 0.09;
+      return new THREE.Box3(p.clone().subScalar(r), p.clone().addScalar(r));
+    }
+    const root = c.viewer.root;
+    const box = new THREE.Box3();
+    for (let i = 0; i < 8; i++) box.expandByPoint(root.localToWorld(new THREE.Vector3(...[0, 1, 2].map((k) => (i & (1 << k) ? focus.box.max[k] : focus.box.min[k])))));
+    return box;
+  }
+  // Окно поворачивается туда же — владелец видит, на что смотрит Claude.
+  function lookFrom(o) {
+    if (o.view) c.viewer.setView(o.view);
+    else if (o.orbit) {
+      const [y, p] = [o.orbit.yaw, o.orbit.pitch].map(THREE.MathUtils.degToRad);
+      c.viewer.setViewDirection(new THREE.Vector3(Math.sin(y) * Math.cos(p), Math.sin(p), Math.cos(y) * Math.cos(p)));
+    }
+  }
+  // Кадр модели; кости поверх — по просьбе.
+  function animShot(o, { bones = false } = {}) {
     const g = A.group.visible;
     const h = A.tc.getHelper();
     const hv = h.visible;
     A.group.visible = bones;
     h.visible = false;
-    A.update();
-    try { return c.viewer.shot([]); } finally { A.group.visible = g; h.visible = hv; }
+    try { return c.viewer.frame({ ...o, before: () => A.update() }); } finally { A.group.visible = g; h.visible = hv; }
   }
-  const loadImg = (src) => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
+  // Крашеная модель — крашеной и в окне.
+  function showPaint() { if (c.viewer.hasTexture() && c.viewer.mode !== 'material') c.setViewMode('material'); }
+  // Ответ команд открытия: как у open_animation, плюс что за файл.
+  async function openedReport(name, extra = {}) {
+    await openAnim(name);
+    showPaint();
+    if (A.stage === 'bound') await A.recheck();
+    const f = await api(`/library/${encodeURIComponent(name)}/facts`);
+    return {
+      ...skeletonReport(), packs: A.packs.map((p) => p.name), motion_list: A.clips.map(motionRow),
+      has_texture: f.has_texture, materials: f.materials, has_skeleton: A.stage === 'bound' || A.rbones.length > 0, has_motions: A.clips.length > 0, ...extra,
+    };
+  }
+  // Агент ставит ключи этой модели — подменять её под ним нельзя.
+  async function notAnimated(name) {
+    const b = await refreshAnimBusy();
+    if (b && b.model === name) throw new Error('The motion agent is working on this model. Wait (wait_for_animator) or stop it first.');
+  }
+  // Окно держит модель открытой: закрыть и открыть заново — файлы другие.
+  async function reopen(name) {
+    if (A.name === name) A.close();
+    await c.refreshLibrary();
+    await c.selectLibrary(name);
+  }
 
   async function findTask(ref, { required = true } = {}) {
     if (!ref) {
@@ -555,9 +630,9 @@ export function installMcp(c) {
         if (!['material', 'clay', 'wire', 'normals'].includes(mode)) throw new Error('mode must be material, clay, wire or normals.');
         flash(document.querySelector(`#view-mode button[data-mode="${mode}"]`));
         c.setViewMode(mode);
-      }
+      } else showPaint();
       if (side) {
-        if (!['front', 'q34', 'right', 'back', 'left', 'top'].includes(side)) throw new Error('view must be front, q34, right, back, left or top.');
+        if (!SIDES.includes(side)) throw new Error(`view must be one of: ${SIDES.join(', ')}.`);
         c.viewer.setView(side);
       }
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -595,8 +670,56 @@ export function installMcp(c) {
     // ── анимации ──
     async open_animation({ model }) {
       await openAnim(model);
-      if (A.stage === 'bound') await A.recheck();
-      return { ...skeletonReport(), packs: A.packs.map((p) => p.name), motion_list: A.clips.map(motionRow) };
+      return openedReport(A.name);
+    },
+
+    // ── модель с диска, без окна выбора файла ──
+    async open_model_file({ path, name, replace }) {
+      if (replace === true && name) await notAnimated(name);
+      toast(t('mcp.opening', { name: base(path) }));
+      const r = await api('/files/open', { method: 'POST', body: { path, name, replace: replace === true } });
+      let note = null;
+      if (r.file_has_skeleton) {
+        // Скелет и движения внутри файла — станут скелетом и движениями студии.
+        try {
+          const data = await c.restoreData(r.name);
+          if (data) await api('/files/restore', { method: 'POST', body: { model: r.name, restore: data } });
+          else note = 'The skeleton in the file was not recognised; the model itself is opened.';
+        } catch (e) { note = `The skeleton in the file could not be taken (${e.code || e.message}); the model itself is opened.`; }
+      }
+      await reopen(r.name);
+      return openedReport(r.name, { file: path, ...(r.replaced ? { replaced: 'The previous model is in the Trash.' } : {}), ...(note ? { note } : {}) });
+    },
+
+    async open_from_painter({ data, file, source, name, replace }) {
+      if (replace === true && name) await notAnimated(name);
+      const res = await c.openPaintBytes(fromBase64(data), { file, source, name, replace: replace === true });
+      await reopen(res.name);
+      const other = !name && res.name !== file.replace(/\.3dpaint$/i, '').replace(/[^\w.-]+/g, '_').replace(/^[._]+/, '').slice(0, 60);
+      return openedReport(res.name, {
+        file: source, remembered_project: source,
+        ...(res.rebound ? { note: 'This project was already open as this model: the paint is updated, its skeleton and motions stay.' }
+          : other ? { note: `The name of the file is taken by another model, so this one is called ${res.name}.` } : {}),
+      });
+    },
+
+    async replace_model_file({ model, path, data, file }) {
+      await c.refreshLibrary();
+      const m = model ? S.library.find((x) => x.name === model) || S.library.find((x) => x.name.toLowerCase() === String(model).toLowerCase()) : S.library.find((x) => x.name === S.libSel);
+      if (!m) throw new Error(model ? `Finished model not found: ${model}. Use list_models.` : 'No finished model is open; pass `model`.');
+      await notAnimated(m.name);
+      if (A.name === m.name) await A.flushClip();
+      toast(t('mcp.opening', { name: base(path) }));
+      let r;
+      try {
+        r = data ? await c.openPaintBytes(fromBase64(data), { file, source: path, into: m.name })
+          : await api('/files/replace', { method: 'POST', body: { model: m.name, path } });
+      } catch (e) {
+        if (e.code !== 'meshDiffers') throw e;
+        throw new Error(`Not replaced, nothing changed: the file has a different mesh than ${m.name}. ${JSON.stringify(e.params?.diff || {})}`);
+      }
+      await reopen(m.name);
+      return openedReport(m.name, { file: path, same_mesh: true, kept: r.kept, previous_file: r.previous });
     },
 
     async build_skeleton({ model, points, pixels, replace }) {
@@ -661,16 +784,19 @@ export function installMcp(c) {
       return skeletonReport();
     },
 
-    async bend_check({ model, amount = 1, view: side = 'q34' }) {
+    async bend_check({ model, amount = 1, view: side, ...rest }) {
       await openAnim(model);
       needBound();
-      if (!SIDES.includes(side)) throw new Error(`view must be one of: ${SIDES.join(', ')}.`);
+      const o = shotOptions({ ...rest, view: side ?? (rest.orbit ? undefined : 'q34') });
+      showPaint();
       const k = Math.min(1, Math.max(0, Number(amount)));
       if (A.clip) A.closeClip();
       A.setBend(k);
       A.onChange();
       await sleep(80);
-      return { image: await animShot({ side }), info: { model: A.name, amount: k, view: side } };
+      lookFrom(o);
+      const cv = animShot({ ...o, box: focusBox(rest.focus), width: rest.width ?? 1000, height: rest.height ?? 1000 });
+      return { image: cv.toDataURL('image/png'), info: { model: A.name, amount: k, view: o.orbit || o.view, mode: o.mode } };
     },
 
     async list_motions({ model }) {
@@ -741,6 +867,7 @@ export function installMcp(c) {
       return {
         finished: true, ok: r.state === 'done', reply: r.reply || null, error: r.error ? errText(r.error) : null,
         joins: (r.joins || []).map((j) => ({ frame: j.frame, same_pose_as: j.motion, at_frame: j.at })), hips_moved_cm: r.lift || 0,
+        self_check: r.selfCheck || null,
         motion: m ? motionRow(m) : null,
       };
     },
@@ -768,53 +895,73 @@ export function installMcp(c) {
         motion: m.name,
         messages: log.slice(-Math.min(60, Math.max(1, limit | 0))).map((x) => ({
           role: x.role, text: x.role === 'error' ? errText({ code: x.code, params: x.params, error: x.text }) : x.text,
-          ...(x.joins ? { joins: x.joins } : {}), ...(x.lift ? { hips_moved_cm: x.lift } : {}),
+          ...(x.joins ? { joins: x.joins } : {}), ...(x.lift ? { hips_moved_cm: x.lift } : {}), ...(x.selfCheck ? { self_check: x.selfCheck } : {}),
         })),
       };
     },
 
-    async screenshot_motion({ model, motion, frame = 0, view: side, bones = false }) {
+    async screenshot_motion({ model, motion, frame = 0, bones = false, ...rest }) {
       await openAnim(model);
-      if (side && !SIDES.includes(side)) throw new Error(`view must be one of: ${SIDES.join(', ')}.`);
       const m = await openMotion(motion);
+      const o = shotOptions(rest);
       if (!(frame >= 0 && frame <= m.frames)) throw new Error(`frame must be 0–${m.frames}.`);
+      showPaint();
       A.setFrame(frame);
+      lookFrom(o);
       await sleep(80);
-      return { image: await animShot({ side, bones: bones === true }), info: { model: A.name, motion: m.name, frame, of: m.frames, view: side || 'current' } };
+      const [w, h] = [rest.width ?? 1000, rest.height ?? 1000];
+      const cv = animShot({ ...o, box: focusBox(rest.focus), width: w, height: h }, { bones: bones === true });
+      return { image: cv.toDataURL('image/png'), info: { model: A.name, motion: m.name, frame, of: m.frames, view: o.orbit || o.view || 'current', focus: rest.focus?.bone || (rest.focus ? 'box' : null), mode: o.mode, backfaces: rest.backfaces || null, size: [w, h] } };
     },
 
-    async motion_sheet({ model, motion, frames, views }) {
+    async motion_sheet({ model, motion, frames, views, ...rest }) {
       await openAnim(model);
       const m = await openMotion(motion);
       const fs = Array.isArray(frames) && frames.length ? frames.map(Number) : [...new Set([0, 1, 2, 3, 4, 5].map((i) => Math.round((m.frames * i) / (m.loop ? 6 : 5))))];
-      if (fs.length > 12 || fs.some((f) => !(f >= 0 && f <= m.frames))) throw new Error(`frames: up to 12 numbers 0–${m.frames}.`);
-      const vs = Array.isArray(views) && views.length ? views : ['front', 'right', 'back'];
-      if (vs.length > 4 || vs.some((v) => !SIDES.includes(v))) throw new Error(`views: up to 4 of ${SIDES.join(', ')}.`);
+      if (fs.length > 24 || fs.some((f) => !(f >= 0 && f <= m.frames))) throw new Error(`frames: up to 24 numbers 0–${m.frames}.`);
+      if (rest.orbit && views) throw new Error('Pass views or orbit, not both.');
+      const vs = rest.orbit ? ['orbit'] : Array.isArray(views) && views.length ? views : ['front', 'right', 'back'];
+      if (vs.length > 6 || (!rest.orbit && vs.some((v) => !SIDES.includes(v)))) throw new Error(`views: up to 6 of ${SIDES.join(', ')}.`);
+      const o = shotOptions(rest);
+      showPaint();
       const was = A.frame;
-      // Камера — одна на весь столбец: по кадрам видно, как тело сдвигается.
-      const S1 = Math.min(320, Math.floor(1560 / fs.length));
       const pad = 22;
+      // Весь лист — не больше width × height (по умолчанию 1560 в ширину):
+      // много кадров — клетки переносятся на следующую строку того же вида.
+      const W = rest.width ?? 1560, H = rest.height ?? 2048;
+      let best = null;
+      for (let cols = 1; cols <= fs.length; cols++) {
+        const rows = Math.ceil(fs.length / cols) * vs.length;
+        const cell = Math.floor(Math.min(W / cols, H / rows - pad, rest.width ? 1024 : 420));
+        if (!best || cell > best.cell || (cell === best.cell && cols > best.cols)) best = { cell, cols, rows };
+      }
+      const { cell, cols, rows } = best;
+      if (cell < 48) throw new Error('Too many frames and views for this size: raise width and height, or take fewer.');
+      // Камера — одна на весь ряд: по кадрам видно, как тело сдвигается.
+      const box = rest.focus ? null : new THREE.Box3();
+      if (box) for (const f of fs) { A.setFrame(f); box.union(c.viewer.poseBox()); }
       const cv = document.createElement('canvas');
-      cv.width = S1 * fs.length;
-      cv.height = (S1 + pad) * vs.length;
+      cv.width = cell * cols;
+      cv.height = (cell + pad) * rows;
       const g = cv.getContext('2d');
       g.fillStyle = '#1c2026';
       g.fillRect(0, 0, cv.width, cv.height);
       g.font = '13px system-ui, sans-serif';
       for (let r = 0; r < vs.length; r++) {
-        A.setFrame(0);
-        c.viewer.setView(vs[r]);
+        const look = rest.orbit ? o : { ...o, view: vs[r] };
+        lookFrom(look);
         for (let i = 0; i < fs.length; i++) {
           A.setFrame(fs[i]);
-          const img = await loadImg(await animShot());
-          const k = Math.min(img.width, img.height);
-          g.drawImage(img, (img.width - k) / 2, (img.height - k) / 2, k, k, i * S1, r * (S1 + pad) + pad, S1, S1);
+          const x = (i % cols) * cell;
+          const y = (r * Math.ceil(fs.length / cols) + Math.floor(i / cols)) * (cell + pad);
+          g.drawImage(animShot({ ...look, box: box || focusBox(rest.focus), width: cell, height: cell }), x, y + pad);
           g.fillStyle = '#e8eaf0';
-          g.fillText(`${vs[r]} · ${fs[i]}`, i * S1 + 8, r * (S1 + pad) + 15);
+          g.fillText(`${vs[r]} · ${fs[i]}`, x + 8, y + 15);
         }
+        await sleep(0);
       }
       A.setFrame(was);
-      return { image: cv.toDataURL('image/png'), info: { model: A.name, motion: m.name, frames: fs, views: vs, layout: 'columns — frames, rows — views' } };
+      return { image: cv.toDataURL('image/png'), info: { model: A.name, motion: m.name, frames: fs, views: rest.orbit ? [o.orbit] : vs, focus: rest.focus?.bone || (rest.focus ? 'box' : null), mode: o.mode, backfaces: rest.backfaces || null, size: [cv.width, cv.height], layout: cols === fs.length ? 'columns — frames, rows — views' : `each view takes ${Math.ceil(fs.length / cols)} rows of ${cols} frames; every cell is labelled "view · frame"` } };
     },
 
     async export_anim_prepare({ model, pack, format }) {
@@ -840,7 +987,7 @@ export function installMcp(c) {
       const mark = errMark();
       const info = await c.paintProject(m);
       if (!info) throw new Error(newErr(mark) || 'The model has no bound skeleton yet.');
-      return { name: m.name, project: info.project, file: info.file };
+      return { name: m.name, project: info.project, file: info.file, home: info.saved || info.source || null, changed: info.changed || [] };
     },
 
     async paint_saved({ name, path }) {
@@ -896,7 +1043,7 @@ export function installMcp(c) {
       try {
         return await fn(args || {});
       } catch (e) {
-        throw new Error(e.code ? errText(e) : e.message);
+        throw new Error(SAY[e.code]?.(e.params || {}) || (e.code ? errText(e) : e.message));
       }
     },
     status(s) {

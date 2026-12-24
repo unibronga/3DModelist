@@ -11,13 +11,17 @@
 # ближайшая кость.
 
 import heapq
+import math
 import re
 import sys
 import json
 import bpy
 import bmesh
+import numpy as np
 from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 from mathutils.geometry import intersect_point_line
+from mathutils.interpolate import poly_3d_calc
 from mathutils.kdtree import KDTree
 
 base, rig_path, dst, report_path = sys.argv[sys.argv.index('--') + 1:][:4]
@@ -297,19 +301,23 @@ CLAV = re.compile(r'^(Left|Right)Shoulder$')
 FORE = re.compile(r'^(Left|Right)(LowerArm|Hand|Fingers|Thumb)$')
 
 
-def calm_arms():
-    if not {'Head', 'Neck', 'LeftUpperArm', 'RightUpperArm'} <= set(bone_names):
-        return 0
-    head_of = {b['name']: gl2bl(joints[b['head']]) for b in rig['bones']}
-    chin, neck = head_of['Head'].z, head_of['Neck'].z
-    size = max(max(o.dimensions) for o in meshes)
-    ids, at, w, links, refs = {}, [], [], [], []
+HUMAN = {'Head', 'Neck', 'LeftUpperArm', 'RightUpperArm'} <= set(bone_names)
+head_of = {b['name']: gl2bl(joints[b['head']]) for b in rig['bones']}
+size = max(max(o.dimensions) for o in meshes)
+
+# Вся модель одной сеткой: точки на шве — одна вершина. at — место, w — веса
+# {кость: доля}, links — соседи по рёбрам с длиной, refs — вершины файла.
+at, w, links, refs, tris = [], [], [], [], []
+
+
+def read_mesh():
+    ids = {}
     for o in meshes:
         names = {g.index: g.name for g in o.vertex_groups if g.name in bone_names}
         mine = []
         for v in o.data.vertices:
             p = o.matrix_world @ v.co
-            k = tuple(round(c / size * 20000) for c in p)       # точки на шве — одна вершина
+            k = tuple(round(c / size * 20000) for c in p)
             if k not in ids:
                 ids[k] = len(at)
                 at.append(p)
@@ -322,6 +330,43 @@ def calm_arms():
             a, b = mine[e.vertices[0]], mine[e.vertices[1]]
             if a != b:
                 links[a][b] = links[b][a] = (at[a] - at[b]).length
+        o.data.calc_loop_triangles()
+        for t in o.data.loop_triangles:
+            q = tuple(mine[i] for i in t.vertices)
+            if len(set(q)) == 3:
+                tris.append(q)
+
+
+def write_mesh(items):
+    for i in items:
+        for o, vi in refs[i]:
+            for n in bone_names:
+                g = o.vertex_groups.get(n) or o.vertex_groups.new(name=n)
+                if w[i].get(n, 0.0) > 1e-4:
+                    g.add([vi], w[i][n], 'REPLACE')
+                else:
+                    g.remove([vi])
+
+
+# Переход между точками, что держатся за разные кости, размазать по сетке.
+def soften(zone, rounds=6):
+    for _ in range(rounds):
+        nxt = {}
+        for i in zone:
+            acc = {n: x * 0.5 for n, x in w[i].items()}
+            pull = {j: 1.0 / max(d, 1e-3 * size) for j, d in links[i].items()}
+            tot = sum(pull.values()) or 1.0
+            for j, k in pull.items():
+                for n, x in w[j].items():
+                    acc[n] = acc.get(n, 0.0) + 0.5 * x * k / tot
+            full = sum(acc.values()) or 1.0
+            nxt[i] = {n: x / full for n, x in acc.items()}
+        for i, q in nxt.items():
+            w[i] = q
+
+
+def calm_arms():
+    chin, neck = head_of['Head'].z, head_of['Neck'].z
 
     def flood(start, ok):
         seen = {start}
@@ -438,33 +483,256 @@ def calm_arms():
     zone = {i for i in touched if share(i, LIMB) <= 0.9 and at[i].z <= chin}
     for _ in range(2):
         zone |= {j for i in zone for j in links[i] if share(j, LIMB) <= 0.9 and at[j].z <= chin}
-    for _ in range(6):
-        nxt = {}
-        for i in zone:
-            acc = {n: x * 0.5 for n, x in w[i].items()}
-            pull = {j: 1.0 / max(d, 1e-3 * size) for j, d in links[i].items()}
-            tot = sum(pull.values()) or 1.0
-            for j, k in pull.items():
-                for n, x in w[j].items():
-                    acc[n] = acc.get(n, 0.0) + 0.5 * x * k / tot
-            full = sum(acc.values()) or 1.0
-            nxt[i] = {n: x / full for n, x in acc.items()}
-        for i, q in nxt.items():
+    soften(zone)
+    return touched | zone
+
+
+# ── одежда и вещи: что на чём лежит ────────────────────────────────────────
+# Веса по близости делят между костями и то, что ездит целиком: нож в ножнах
+# гнулся между бедром и тазом, навершие отъезжало от рукояти, пояс ходил за
+# ногами, а между рукавом и проймой жилета у поднятой руки открывалась дыра
+# (merc_1_apose, 24.12). Три правила, только для «Человека»:
+#   пояс  — выше тазобедренного сустава доля бедра плавно отходит тазу;
+#   слои  — ткань, лежащая на другой ткани, берёт веса той, на которой лежит;
+#   вещи  — отдельная деталь, что не охватывает ни одной кости (нож, сумка,
+#           пряжка), едет целиком: один набор весов — от места, где она висит;
+#           вещи, что касаются друг друга, — одной группой.
+THIGH = re.compile(r'^(Left|Right)UpperLeg$')
+WAIST = 0.05         # доля роста: на столько выше сустава бедро сходит на нет
+LAYER = 0.012        # слой лежит на слое: не дальше этой доли роста
+SEAM = 0.004         # края слоёв сходятся: рукав в пройме
+TOUCH = 0.0025       # вещи касаются друг друга
+THIN = 0.2           # шире этого в двух измерениях — плащ, а не вещь
+
+
+def mix(items):
+    acc, tot = {}, 0.0
+    for q, k in items:
+        tot += k
+        for n, x in q.items():
+            acc[n] = acc.get(n, 0.0) + x * k
+    return {n: x / tot for n, x in acc.items()} if tot else {}
+
+
+def dress():
+    changed = set()
+    # Пояс.
+    for i, p in enumerate(at):
+        for n in [n for n in w[i] if THIGH.match(n)]:
+            k = (p.z - head_of[n].z) / (WAIST * size)
+            if k <= 0:
+                continue
+            k = min(1.0, k)
+            off = w[i][n] * k * k * (3 - 2 * k)
+            w[i][n] -= off
+            w[i]['Hips'] = w[i].get('Hips', 0.0) + off
+            changed.add(i)
+
+    # Детали: связные куски сетки.
+    part_of = [-1] * len(at)
+    parts = []
+    for i in range(len(at)):
+        if part_of[i] >= 0:
+            continue
+        todo, items = [i], []
+        part_of[i] = len(parts)
+        while todo:
+            j = todo.pop()
+            items.append(j)
+            for u in links[j]:
+                if part_of[u] < 0:
+                    part_of[u] = len(parts)
+                    todo.append(u)
+        parts.append(items)
+    faces = [[] for _ in parts]
+    for t in tris:
+        faces[part_of[t[0]]].append(t)
+
+    # Охватывает ли деталь кость: видна ли она вокруг неё почти со всех сторон.
+    def around(k):
+        pts = []
+        for a, b, c in faces[k]:
+            for u, v in ((a, b), (b, c), (c, a)):
+                n = max(1, int((at[u] - at[v]).length / (0.01 * size)))
+                pts += [at[u].lerp(at[v], x / n) for x in range(n)]
+        for _, a, b in segs:
+            d = b - a
+            L = d.length
+            if L < 1e-6:
+                continue
+            d = d / L
+            u = d.orthogonal().normalized()
+            v = d.cross(u)
+            seen = set()
+            for p in pts:
+                q = p - a
+                if -0.25 * L <= q.dot(d) <= 1.25 * L:
+                    seen.add(int((math.atan2(q.dot(v), q.dot(u)) / math.pi + 1) * 8) % 16)
+            if len(seen) >= 13:
+                return True
+        return False
+
+    def breadth(k):
+        """Второй по величине размер детали — по её собственным осям."""
+        pts = np.array([at[i] for i in parts[k]])
+        _, _, ax = np.linalg.svd(pts - pts.mean(axis=0), full_matrices=False)
+        return sorted(np.ptp(pts @ ax.T, axis=0))[1]
+
+    whole = [k for k in range(len(parts)) if faces[k] and len(parts) > 1 and breadth(k) < THIN * size and not around(k)]
+    soft = [t for k in range(len(parts)) if k not in whole for t in faces[k]]
+    if not soft:
+        whole, soft = [], tris
+
+    # Слои.
+    norm = [Vector((0, 0, 0)) for _ in at]
+    for a, b, c in tris:
+        n = (at[b] - at[a]).cross(at[c] - at[a])
+        for i in (a, b, c):
+            norm[i] += n
+    for n in norm:
+        n.normalize()
+    tree = BVHTree.FromPolygons(at, soft)
+
+    def share_at(tri, p):
+        a, b, c = tri
+        k = poly_3d_calc([at[a], at[b], at[c]], p)
+        return mix([(w[a], k[0]), (w[b], k[1]), (w[c], k[2])])
+
+    def reach(i):
+        """Докуда от точки по самой сетке — недалеко, дальше уже другой слой."""
+        seen, q = {i: 0.0}, [(0.0, i)]
+        while q:
+            d, j = heapq.heappop(q)
+            if d > seen[j]:
+                continue
+            for u, e in links[j].items():
+                if d + e < 0.04 * size and d + e < seen.get(u, 1e9):
+                    seen[u] = d + e
+                    heapq.heappush(q, (d + e, u))
+        return seen
+
+    def apart(seen, tri, hit, dist):
+        way = min(seen.get(j, 1e9) + (at[j] - hit).length for j in tri)
+        return way > max(0.01 * size, 4 * dist)
+
+    def under(i):
+        """Треугольник ткани, на которой лежит точка, и место на нём."""
+        seen, start = reach(i), at[i]
+        d = -norm[i]
+        p, left = at[i] + d * (1e-5 * size), LAYER * size
+        for _ in range(6):
+            hit, n, f, dist = tree.ray_cast(p, d, left)
+            if hit is None:
+                return None
+            if n.dot(norm[i]) > 0.3 and i not in soft[f] and apart(seen, soft[f], hit, (hit - start).length):
+                return soft[f], hit
+            p = hit + d * (1e-5 * size)
+            left -= dist + 1e-5 * size
+            if left <= 0:
+                return None
+        return None
+
+    loose = {i for k in whole for i in parts[k]}
+    lies = {}
+    for i in range(len(at)):
+        if i in loose or w[i].get('Head', 0) > 0.3:
+            continue
+        hit = under(i)
+        if hit and max(w[j].get('Head', 0) for j in hit[0]) < 0.3:
+            lies[i] = hit
+    for _ in range(3):                                 # ремень на жилете, жилет на рубашке
+        fresh = {i: share_at(*hit) for i, hit in lies.items()}
+        for i, q in fresh.items():
             w[i] = q
-    touched |= zone
+    # Края: рукав входит в пройму, точки рядом, а сеткой не связаны (или связаны
+    # далеко). Держать их вместе — общий вес пополам с обеих сторон.
+    meet = {}
+    for i in range(len(at)):
+        if i in loose or i in lies or w[i].get('Head', 0) > 0.3:
+            continue
+        seen, best = reach(i), None
+        for hit, n, f, dist in tree.find_nearest_range(at[i], SEAM * size):
+            if n.dot(norm[i]) > 0.3 and i not in soft[f] and (best is None or dist < best[2]) and apart(seen, soft[f], hit, dist):
+                best = (soft[f], hit, dist)
+        if best and max(w[j].get('Head', 0) for j in best[0]) < 0.3:
+            meet[i] = best[:2]
+    for _ in range(4):
+        fresh = {i: mix([(w[i], 1.0), (share_at(*hit), 1.0)]) for i, hit in meet.items()}
+        for i, q in fresh.items():
+            w[i] = q
+    lies.update(meet)
+    changed |= set(lies)
+    ring = set(lies)
+    for _ in range(2):
+        ring |= {j for i in ring for j in links[i] if w[j].get('Head', 0) < 0.3 and j not in loose}
+    ring -= set(lies)
+    soften(ring)
+    changed |= ring
 
-    for i in touched:
-        for o, vi in refs[i]:
-            for n in bone_names:
-                g = o.vertex_groups.get(n) or o.vertex_groups.new(name=n)
-                if w[i].get(n, 0.0) > 1e-4:
-                    g.add([vi], w[i][n], 'REPLACE')
-                else:
-                    g.remove([vi])
-    return len(touched)
+    # Вещи: группами, вес — от того, чего вещь касается.
+    group = {k: k for k in whole}
+
+    def top(k):
+        while group[k] != k:
+            k = group[k]
+        return k
+    trees = {k: BVHTree.FromPolygons(at, faces[k]) for k in whole}
+    for a in whole:
+        for b in whole:
+            if a != b and top(a) != top(b) and any(trees[b].find_nearest(at[i], TOUCH * size)[0] is not None for i in parts[a]):
+                group[top(a)] = top(b)
+    held = {}
+    for g in {top(k) for k in whole}:
+        mine = [i for k in whole if top(k) == g for i in parts[k]]
+        z0, z1 = min(at[i].z for i in mine), max(at[i].z for i in mine)
+        def touch(low):
+            near = []
+            for i in mine:
+                if at[i].z < low:
+                    continue
+                hit, _, f, dist = tree.find_nearest(at[i])
+                if hit is not None:
+                    near.append((dist, soft[f], hit))
+            near.sort(key=lambda x: x[0])
+            near = [x for x in near if x[0] <= near[0][0] + 0.005 * size]
+            return mix([(share_at(t, p), 1.0) for _, t, p in near])
+
+        # Пришито — по всему касанию; висит с пояса вдоль бедра — по верху.
+        q = touch(z0)
+        if any(THIGH.match(n) and x > 0.05 for n, x in q.items()) and z1 > min(head_of[n].z for n in head_of if THIGH.match(n)):
+            q = touch(z1 - 0.35 * (z1 - z0))
+        q = {n: x for n, x in q.items() if x >= 0.1} or q
+        q = dict(sorted(q.items(), key=lambda x: -x[1])[:4])
+        tot = sum(q.values())
+        held[g] = {n: x / tot for n, x in q.items()}
+        for i in mine:
+            w[i] = dict(held[g])
+        changed |= set(mine)
+
+    # Отчёт: какая деталь кому отдана (координаты glTF, метры).
+    out = []
+    for k in sorted(range(len(parts)), key=lambda k: -len(parts[k])):
+        pts = [at[i] for i in parts[k]]
+        lo = [min(p[c] for p in pts) for c in range(3)]
+        hi = [max(p[c] for p in pts) for c in range(3)]
+        q = held[top(k)] if k in group else mix([(w[i], 1.0) for i in parts[k]])
+        out.append({
+            'object': refs[parts[k][0]][0][0].name, 'verts': len(parts[k]), 'whole': k in group,
+            **({'group': 1 + sorted(held).index(top(k))} if k in group else {}),
+            'center': [round((lo[0] + hi[0]) / 2, 3), round((lo[2] + hi[2]) / 2, 3), round(-(lo[1] + hi[1]) / 2, 3)],
+            'size': [round(hi[0] - lo[0], 3), round(hi[2] - lo[2], 3), round(hi[1] - lo[1], 3)],
+            'held_by': {n: round(x, 2) for n, x in sorted(q.items(), key=lambda x: -x[1]) if x >= 0.05},
+        })
+    return changed, out, len(lies)
 
 
-calmed = calm_arms()
+calmed, layered, details = 0, 0, []
+if HUMAN:
+    read_mesh()
+    fix = calm_arms()
+    calmed = len(fix)
+    more, details, layered = dress()
+    write_mesh(fix | more)
 
 fixed = 0
 for o in meshes:
@@ -489,5 +757,5 @@ view.objects.active = arm
 bpy.ops.export_scene.gltf(filepath=dst, export_format='GLB', export_yup=True,
                           export_skins=True, export_animations=False)
 
-json.dump({'method': method, 'voxel': voxel, 'parts': parts, 'verts': total, 'missed': missed, 'fixed': fixed, 'calmed': calmed, 'v': 2,
-           'bones': len(bone_names)}, open(report_path, 'w', encoding='utf-8'))
+json.dump({'method': method, 'voxel': voxel, 'parts': parts, 'verts': total, 'missed': missed, 'fixed': fixed, 'calmed': calmed, 'layered': layered, 'v': 3,
+           'bones': len(bone_names), 'details': details}, open(report_path, 'w', encoding='utf-8'), ensure_ascii=False)

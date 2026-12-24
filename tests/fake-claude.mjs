@@ -30,7 +30,10 @@ const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 if (/Ты — аниматор персонажа|Вот твоё движение глазами/.test(prompt)) {
   out({ type: 'system', subtype: 'init', session_id: sid, model: 'fake-claude' });
   await pause(/подумай подольше/.test(prompt) ? 20000 : 1200);
-  let result = 'Проверил: всё на месте.';
+  // Листы стыков обещаны в просьбе — они должны лежать на диске.
+  const sheets = [...prompt.matchAll(/(\/\S+\.png)/g)].map((m) => m[1]);
+  const lost = sheets.filter((f) => !fs.existsSync(f));
+  let result = lost.length ? `Нет листов: ${lost.join(', ')}` : `Проверил: всё на месте, листов ${sheets.length}.\n\`\`\`check\n[{"place":"left_armpit","found":"чисто","fixed":false},{"place":"neck","found":"чисто","fixed":false}]\n\`\`\``;
   if (/Ты — аниматор/.test(prompt)) {
     const ask = prompt.slice(prompt.lastIndexOf('Просьба человека:'));
     const m = /начни с «([^»]+)» кадр (\d+)/.exec(ask);

@@ -12,9 +12,12 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
+import zlib from 'node:zlib';
 import { ws } from './store.mjs';
 import { UserError } from './errors.mjs';
 import * as anim from './anim.mjs';
+import { trashModel } from './library.mjs';
 
 const okName = (n) => /^[\w.-]+$/.test(n) && !n.startsWith('.');
 const outDir = (name) => path.join(ws(), 'out', name);
@@ -67,6 +70,15 @@ function zipEntries(buf) {
     p += 46 + nameLen + extraLen + commentLen;
   }
   return out;
+}
+
+// Содержимое одной записи.
+function zipRead(buf, name) {
+  const e = zipEntries(buf).find((x) => x.name === name);
+  if (!e) return null;
+  const method = e.local.readUInt16LE(8);
+  const data = e.local.subarray(30 + e.local.readUInt16LE(26) + e.local.readUInt16LE(28));
+  return method === 0 ? data : method === 8 ? zlib.inflateRawSync(data) : null;
 }
 
 // Новый zip: записи как были, `name` — новыми байтами (или дописан).
@@ -131,11 +143,59 @@ function pickName(file, source) {
   for (let n = 2; ; n++) if (!dirs.includes(`${stem}_${n}`)) return `${stem}_${n}`;
 }
 
+// Своё имя вместо имени файла: занято другой моделью — отказ, если не replace.
+function wantName(want, source, replace) {
+  const name = String(want);
+  if (!okName(name) || name.length > 60) throw new UserError('badModelName', { name });
+  const mine = source && (readJson(infoFile(name))?.paths || []).includes(source);
+  const taken = !mine && (fs.existsSync(outDir(name)) || fs.existsSync(path.join(ws(), 'anim', name)));
+  if (taken && !replace) throw new UserError('modelExists', { name });
+  return { name, taken };
+}
+
 /** Имя модели для проекта — странице, чтобы назвать атласы лица так же. */
-export function nameFor(file, source) {
+export function nameFor(file, source, { name = null, replace = false } = {}) {
   const f = path.basename(String(file || ''));
   if (!/\.3dpaint$/i.test(f)) throw new UserError('paintBad');
-  return pickName(f, typeof source === 'string' && path.isAbsolute(source) ? source : null);
+  const from = typeof source === 'string' && path.isAbsolute(source) ? source : null;
+  return name ? wantName(name, from, replace).name : pickName(f, from);
+}
+
+// Каким файл проекта был, когда мы его читали или писали: изменился с тех пор
+// — в 3DPainter рисовали дальше, и сохранять поверх нельзя.
+const seenOf = (p) => { try { const s = fs.statSync(p); return { t: Math.round(s.mtimeMs), size: s.size }; } catch { return null; } };
+const seenNow = (i, p) => ({ ...(i.seen || {}), ...(p ? { [p]: seenOf(p) } : {}) });
+const changed = (i, p) => { const was = p && i.seen?.[p]; const now = p && seenOf(p); return !!(was && now && (was.t !== now.t || was.size !== now.size)); };
+
+// Копия проекта, атласы лица и откуда он — рядом с моделью.
+function keepProject(name, { file, source, paint, extras }) {
+  const dir = outDir(name);
+  writeAtomic(projFile(name), paint);
+  // Прежние атласы лица — прочь: лицо могли убрать или переименовать части.
+  for (const f of fs.readdirSync(dir)) if (/_face(_\w+\.png|\.json)$/.test(f)) fs.rmSync(path.join(dir, f), { force: true });
+  for (const x of Array.isArray(extras) ? extras : []) {
+    const n = path.basename(String(x?.name || ''));
+    if (/^[\w.-]+_face(_\w+\.png|\.json)$/.test(n) && typeof x.data === 'string') writeAtomic(path.join(dir, n), Buffer.from(x.data, 'base64'));
+  }
+  const was = readJson(infoFile(name), {});
+  const paths = [...new Set([source, ...(was.paths || [])].filter(Boolean))].slice(0, 10);
+  writeAtomic(infoFile(name), JSON.stringify({ file, source: source || was.source || null, paths, opened: Date.now(), saved: was.saved || null, seen: seenNow(was, source) }, null, 1));
+}
+
+function projectOf(body) {
+  const file = path.basename(String(body.file || ''));
+  if (!/\.3dpaint$/i.test(file) || typeof body.glb !== 'string') throw new UserError('paintBad');
+  const source = typeof body.source === 'string' && path.isAbsolute(body.source) && fs.existsSync(body.source) ? body.source : null;
+  if (!source && typeof body.paint !== 'string') throw new UserError('paintBad');
+  // Байты, по которым страница сводила слои, главнее файла: его могли успеть переписать.
+  const paint = typeof body.paint === 'string' ? Buffer.from(body.paint, 'base64') : fs.readFileSync(source);
+  zipEntries(paint);                                   // это вообще zip?
+  return { file, source, paint, extras: body.extras };
+}
+async function withTemp(data, fn) {
+  const tmp = path.join(os.tmpdir(), `modelist_${process.pid}_${Date.now()}.glb`);
+  fs.writeFileSync(tmp, data);
+  try { return await fn(tmp); } finally { fs.rmSync(tmp, { force: true }); }
 }
 
 /**
@@ -143,32 +203,34 @@ export function nameFor(file, source) {
  *         extras: [{name, data}] — атласы и описание лица }
  */
 export async function importPaint(body = {}) {
-  const file = path.basename(String(body.file || ''));
-  if (!/\.3dpaint$/i.test(file) || typeof body.glb !== 'string') throw new UserError('paintBad');
-  const source = typeof body.source === 'string' && path.isAbsolute(body.source) && fs.existsSync(body.source) ? body.source : null;
-  if (!source && typeof body.paint !== 'string') throw new UserError('paintBad');
-  const name = pickName(file, source);
-  const dir = outDir(name);
-  fs.mkdirSync(dir, { recursive: true });
-  const paint = source ? fs.readFileSync(source) : Buffer.from(body.paint, 'base64');
-  zipEntries(paint);                                   // это вообще zip?
-  writeAtomic(projFile(name), paint);
-  // Прежние атласы лица — прочь: лицо могли убрать или переименовать части.
-  for (const f of fs.readdirSync(dir)) if (/_face(_\w+\.png|\.json)$/.test(f)) fs.rmSync(path.join(dir, f), { force: true });
-  for (const x of Array.isArray(body.extras) ? body.extras : []) {
-    const n = path.basename(String(x?.name || ''));
-    if (/^[\w.-]+_face(_\w+\.png|\.json)$/.test(n) && typeof x.data === 'string') writeAtomic(path.join(dir, n), Buffer.from(x.data, 'base64'));
-  }
-  writeAtomic(path.join(dir, `${name}.glb`), Buffer.from(body.glb, 'base64'));
-  const was = readJson(infoFile(name), {});
-  const paths = [...new Set([source, ...(was.paths || [])].filter(Boolean))].slice(0, 10);
-  writeAtomic(infoFile(name), JSON.stringify({ file, source: source || was.source || null, paths, opened: Date.now(), saved: was.saved || null }, null, 1));
+  const pr = projectOf(body);
+  let name;
+  if (body.name) {
+    const w = wantName(body.name, pr.source, body.replace === true);
+    name = w.name;
+    if (w.taken) { const r = trashModel(name, { anim: true }); if (!r.ok) throw new UserError(r.code); }
+  } else name = pickName(pr.file, pr.source);
+  fs.mkdirSync(outDir(name), { recursive: true });
+  keepProject(name, pr);
+  writeAtomic(path.join(outDir(name), `${name}.glb`), Buffer.from(body.glb, 'base64'));
   // Скелет уже был — пересобрать основу и привязку с новой покраской; не было,
   // а в проекте он есть (сохраняли из другой студии или под другим именем) —
   // восстановить скелет и движения из файла.
   const rebound = await anim.repaint(name);
-  const restored = !rebound && body.restore ? await anim.restore(name, body.restore) : false;
+  const model = !rebound && body.restore ? zipRead(pr.paint, 'model.glb') : null;
+  const restored = !rebound && body.restore ? (model ? await withTemp(model, (f) => anim.restore(name, body.restore, f)) : await anim.restore(name, body.restore)) : false;
   return { name, rebound, restored, clips: restored ? (body.restore.clips || []).length : 0 };
+}
+
+/**
+ * Проект — новой покраской уже готовой модели (та же сетка): скелет, привязка
+ * и движения модели остаются, а сохранять дальше можно в этот проект.
+ */
+export async function replaceWithPaint(name, body = {}) {
+  const pr = projectOf(body);
+  const r = await withTemp(Buffer.from(body.glb, 'base64'), (f) => anim.replaceFile(name, f));
+  keepProject(name, pr);
+  return r;
 }
 
 // ── сохранить ───────────────────────────────────────────────────────────────
@@ -176,7 +238,8 @@ export async function importPaint(body = {}) {
 export function info(name) {
   if (!okName(name) || !fs.existsSync(projFile(name))) throw new UserError('paintNone');
   const i = readJson(infoFile(name), {});
-  return { name, project: `out/${name}/${name}.3dpaint`, source: i.source || null, saved: i.saved || null, file: i.file || `${name}.3dpaint` };
+  return { name, project: `out/${name}/${name}.3dpaint`, source: i.source || null, saved: i.saved || null, file: i.file || `${name}.3dpaint`,
+    changed: [i.saved, i.source].filter((p) => changed(i, p)) };
 }
 
 /** body: { glb (base64) } — модель со скелетом и движениями вместо model.glb. */
@@ -195,9 +258,10 @@ export function noteSaved(name, where) {
   if (typeof where !== 'string' || !path.isAbsolute(where)) throw new UserError('paintBad');
   const i = readJson(infoFile(name), {});
   i.saved = where;
+  i.seen = seenNow(i, where);
   i.paths = [...new Set([where, ...(i.paths || [])])].slice(0, 10);
   writeAtomic(infoFile(name), JSON.stringify(i, null, 1));
   return info(name);
 }
 
-export const _test = { zipEntries, zipReplace, crc32 };
+export const _test = { zipRead, zipEntries, zipReplace, crc32 };

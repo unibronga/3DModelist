@@ -491,12 +491,14 @@ function clipFromAnimation(anim, boneNames, i) {
   if (!times || times.length < 2) return null;
   const step = times[1] - times[0];
   const fps = ALLOWED_FPS.reduce((b, x) => (Math.abs(1 / step - x) < Math.abs(1 / step - b) ? x : b), 30);
-  const frames = Math.max(1, Math.round(anim.duration * fps));
+  // Движение в файле может начинаться не с нуля (FBX считает кадры с первого).
+  const t0 = times[0];
+  const frames = Math.max(1, Math.round((times[times.length - 1] - t0) * fps));
   const loop = /-loop$/.test(anim.name);
   const keys = {};
   // Значение трека в кадр f (кадры могут не совпадать с выборками — берём ближайшую).
   const at = (tr, f, size) => {
-    const t = f / fps;
+    const t = t0 + f / fps;
     let j = 0;
     while (j < tr.times.length - 1 && Math.abs(tr.times[j + 1] - t) <= Math.abs(tr.times[j] - t)) j++;
     return Array.from(tr.values.subarray(j * size, j * size + size));
@@ -520,7 +522,7 @@ function clipFromAnimation(anim, boneNames, i) {
     keys[bone] = ks;
   }
   if (!Object.keys(keys).length) return null;
-  const name = anim.name.replace(/-loop$/, '').replace(/_/g, ' ').trim() || `Motion ${i + 1}`;
+  const name = anim.name.replace(/^.*\|/, '').replace(/-loop$/, '').replace(/_/g, ' ').trim() || `Motion ${i + 1}`;
   return { id: 'r' + i + Date.now().toString(36), name, fps, frames, loop, created: Date.now() + i, keys };
 }
 

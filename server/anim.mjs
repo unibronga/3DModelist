@@ -16,6 +16,8 @@ import { load, exists } from './settings.mjs';
 import { UserError } from './errors.mjs';
 import { runAnimAgent } from './agent.mjs';
 import { bakeGlb, poseChecks, sample, skinMesh, soles, soleLow, stretch, tidySkin } from './anim-pose.mjs';
+import { carryWeights, compare, fitClips, solid } from './mesh-match.mjs';
+import { convert } from './blender.mjs';
 import os from 'node:os';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -45,7 +47,7 @@ function model(name) {
 // что студия сделала из сырого (gen_*/<модель>.glb); сырой файл генератора
 // ростом ровно 1 м — только если больше ничего нет: по алфавиту он первый,
 // и до 0.10 анимация выгружалась ростом 1 м вместо 1,8.
-const mainFile = (m) => {
+export const mainFile = (m) => {
   const glb = m.files.filter((f) => /\.glb$/i.test(f.path));
   return (glb.find((f) => !f.path.includes('/gen_')) || glb.find((f) => path.basename(f.path) === `${m.name}.glb`) || glb[0] || m.files[0]).path;
 };
@@ -249,30 +251,88 @@ async function bindTo(d, base, rig, skin, report) {
   tidySkin(skin);
 }
 
-// Модель перекрасили (проект 3DPainter открыт снова): основа — заново с тем же
-// поворотом, привязка — заново к тому же скелету; движения не трогаются.
-// Анимации у модели ещё не было — делать нечего. Возвращает, пересобрано ли.
-export async function repaint(name) {
+// Новый файл той же модели (покрасили, открыли проект снова). Основа — заново с
+// тем же поворотом; сетка та же — веса костей переносятся со старой привязки
+// один в один, другая — привязка считается заново к тому же скелету. Движения
+// не трогаются. strict — другая сетка это отказ. Пока всё не посчитано, не
+// меняется ничего; commit — положить на место сам файл модели, вместе со всем.
+async function renew(name, src, { strict = false, commit = null } = {}) {
   const m = model(name);
   const d = dirOf(name);
-  let was = readJson(path.join(d, 'base.json'), null);
-  if (!was || !fs.existsSync(path.join(d, 'base.glb'))) return false;
-  if ((was.v || 1) < 3) { await job(name, 'prepare', () => toMeters(name, m, was)); was = readJson(path.join(d, 'base.json'), was); }
-  const bound = fs.existsSync(path.join(d, 'skin.glb')) && fs.existsSync(path.join(d, 'rig.json'));
-  await job(name, 'prepare', async () => {
-    await runPy('anim_base.py', [path.join(ws(), mainFile(m)), path.join(d, 'base.glb'), String(was.turn ?? 0), path.join(d, 'base.json')], 120000);
-    if (!bound) return;
-    const tmp = path.join(d, 'skin.tmp.glb');
-    await bindTo(d, path.join(d, 'base.glb'), path.join(d, 'rig.json'), tmp, path.join(d, 'skin.json'));
-    fs.renameSync(tmp, path.join(d, 'skin.glb'));
+  const at = (f) => path.join(d, f);
+  let was = readJson(at('base.json'), null);
+  if (!was || !fs.existsSync(at('base.glb'))) return null;
+  if ((was.v || 1) < 3) { await job(name, 'prepare', () => toMeters(name, m, was)); was = readJson(at('base.json'), was); }
+  const bound = fs.existsSync(at('skin.glb')) && fs.existsSync(at('rig.json'));
+  return job(name, 'prepare', async () => {
+    const tmp = ['base.tmp.glb', 'base.tmp.json', 'skin.tmp.glb', 'skin.tmp.json'].map(at);
+    try {
+      await runPy('anim_base.py', [src, tmp[0], String(was.turn ?? 0), tmp[1]], 120000);
+      const cmp = compare(solid(at('base.glb')), solid(tmp[0]));
+      if (strict && !cmp.same) throw new UserError('meshDiffers', { diff: cmp.diff });
+      let kept = false;
+      if (bound) {
+        await bindTo(d, tmp[0], at('rig.json'), tmp[2], tmp[3]);
+        kept = cmp.same && carryWeights(tmp[2], solid(at('skin.glb')));
+        if (strict && !kept) throw new UserError('meshDiffers', { diff: { weights: 'the old binding could not be carried over' } });
+      }
+      commit?.();
+      fs.renameSync(tmp[0], at('base.glb'));
+      fs.renameSync(tmp[1], at('base.json'));
+      if (bound) {
+        fs.renameSync(tmp[2], at('skin.glb'));
+        if (!kept) fs.renameSync(tmp[3], at('skin.json'));       // привязка прежняя — и отчёт о ней прежний
+      }
+      return { bound, kept };
+    } finally { for (const f of tmp) fs.rmSync(f, { force: true }); }
   });
-  return true;
+}
+
+// Модель перекрасили (проект 3DPainter открыт снова). Анимации у неё ещё не
+// было — делать нечего. Возвращает, пересобрано ли.
+export async function repaint(name) {
+  return !!(await renew(name, path.join(ws(), mainFile(model(name)))));
+}
+
+/**
+ * Подменить файл готовой модели новым (GLB) с той же сеткой. Скелет, привязка
+ * и движения остаются. Другая сетка — UserError meshDiffers с отчётом, и ничего
+ * не меняется. Прежний файл — в runs/replaced/.
+ */
+export async function replaceFile(name, file) {
+  const m = model(name);
+  if (agentRunning(name).length || busy.has(name)) throw new UserError('animBusy');
+  const main = path.join(ws(), mainFile(m));
+  const dst = path.join(ws(), 'out', name, `${name}.glb`);
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+  const keep = path.join(ws(), 'runs', 'replaced', `${name}_${stamp}${path.extname(main)}`);
+  const commit = () => {
+    fs.mkdirSync(path.dirname(keep), { recursive: true });
+    fs.copyFileSync(main, keep);
+    fs.copyFileSync(file, dst + '.part');
+    fs.renameSync(dst + '.part', dst);
+    if (main !== dst && path.dirname(main) === path.dirname(dst)) fs.rmSync(main);   // main.fbx рядом с новым main.glb — уже не она
+  };
+  const r = await renew(name, file, { strict: true, commit });
+  if (!r) {
+    // Анимации ещё не было: сверяем сами файлы.
+    let old = main;
+    if (!/\.glb$/i.test(main)) { old = path.join(os.tmpdir(), `modelist_${process.pid}_${Date.now()}.glb`); await convert(main, old); }
+    try {
+      const cmp = compare(solid(old), solid(file));
+      if (!cmp.same) throw new UserError('meshDiffers', { diff: cmp.diff });
+      commit();
+    } finally { if (old !== main) fs.rmSync(old, { force: true }); }
+  }
+  return { name, kept: { skeleton: fs.existsSync(path.join(dirOf(name), 'rig.json')), binding: !!r?.kept, motions: clipFiles(name).length }, previous: rel(keep) };
 }
 
 // Скелет и движения из проекта 3DPainter, сохранённого студией (страница
 // собрала их из файла, src/painter.js): основа с тем же поворотом, скелет,
 // движения, пак, привязка. Свой скелет у модели уже есть — он главнее.
-export async function restore(name, data = {}) {
+// from — GLB, откуда всё это: веса костей берутся из него же (сетка та же),
+// а ключи — в оси костей, как их строит студия.
+export async function restore(name, data = {}, from = null) {
   const m = model(name);
   const d = dirOf(name);
   if (fs.existsSync(path.join(d, 'rig.json')) || !data.rig) return false;
@@ -287,6 +347,13 @@ export async function restore(name, data = {}) {
     for (const c of clips) saveClip(name, c.id, { ...c, pack: packs[0].id });
   }
   await bind(name);
+  if (from) {
+    const skin = path.join(d, 'skin.glb');
+    try {
+      if (carryWeights(skin, solid(from, turn))) writeJson(path.join(d, 'skin.json'), { ...readJson(path.join(d, 'skin.json'), {}), method: 'file', details: undefined });
+      for (const c of fitClips(clips, from, turn, skin)) saveClip(name, c.id, { ...c, pack: readJson(path.join(d, 'packs.json'), [])[0]?.id });
+    } catch (e) { console.error('[anim] веса и движения из файла:', e.message); }   // останется своя привязка
+  }
   return true;
 }
 
@@ -805,6 +872,34 @@ const sheetFrames = (c) => {
   return [...new Set(at.map((x) => Math.round(x)))];
 };
 
+// Что смотрит агент на листах проверки (server/py/anim_check.py) — по-русски для него.
+const LOOK = {
+  front: 'спереди', left: 'слева', back: 'сзади', right: 'справа', top: 'сверху', bottom: 'снизу',
+  left_armpit: 'левая подмышка', right_armpit: 'правая подмышка', neck: 'шея', belt_front: 'пояс спереди', belt_back: 'пояс сзади', groin: 'пах',
+};
+const HOLE = 0.05;             // % клетки: на столько больше изнанки, чем в покое, — уже дыра
+async function lookAtSeams(skin, clip, frames, cwd, tag) {
+  const at = (f) => path.join(cwd, `${f}_${tag}`);
+  bakeGlb(skin, clip, at('check') + '.glb');
+  await runPy('anim_check.py', [at('check') + '.glb', at('sides') + '.png', at('close') + '.png', at('check') + '.json', frames.join(','), String(clip.fps)], 180000);
+  const r = readJson(at('check') + '.json');
+  if (!r) return null;
+  return {
+    frames, sides: r.sides, places: r.places, all: at('sides') + '.png', close: r.places.length ? at('close') + '.png' : null,
+    holes: r.cells.filter((c) => c.inside - c.at_rest > HOLE).map((c) => ({ place: c.place, frame: c.frame, backface_percent: c.inside, at_rest_percent: c.at_rest })),
+  };
+}
+// Что агент сам нашёл на листах: блок ```check в его ответе.
+function parseCheck(reply) {
+  const m = [...String(reply || '').matchAll(/```check\s*([\s\S]*?)```/g)].pop();
+  if (!m) return null;
+  try {
+    const list = JSON.parse(m[1]);
+    if (!Array.isArray(list)) return null;
+    return list.slice(0, 40).map((x) => ({ place: String(x?.place || '').slice(0, 60), found: String(x?.found || '').slice(0, 300), fixed: x?.fixed === true })).filter((x) => x.place);
+  } catch { return null; }
+}
+
 async function runMotion({ name, d, clipId, clip, ctx, job, prompt, model, others = [], message = '' }) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'modelist-anim-'));
   const file = path.join(d, 'clips', clipId + '.json');
@@ -828,6 +923,9 @@ async function runMotion({ name, d, clipId, clip, ctx, job, prompt, model, other
   const say = (reply) => String(reply || '').split('```')[0].trim().slice(0, 800);
   try {
     let r = await ask(prompt, 2);
+    let seams = null;                          // последняя проверка стыков
+    let seamsOf = null;                        // какое именно движение она видела
+    const seen = [];
     let motion = r.ok ? parseMotion(r.reply, ctx, clip, others) : null;
     if (!motion) {
       job.state = 'error';
@@ -854,12 +952,17 @@ async function runMotion({ name, d, clipId, clip, ctx, job, prompt, model, other
         bakeGlb(skin, cur, glb);
         await runPy('anim_sheet.py', [glb, png, frames.join(','), String(cur.fps)], 180000);
       } catch { break; }
+      // Стыки одежды: изнанка пурпурным, со всех сторон и крупно. Не вышло — без них.
+      try { seams = await lookAtSeams(skin, cur, frames, cwd, round); seamsOf = JSON.stringify(cur.keys); } catch (e) { console.error('[anim] проверка стыков:', e.message); }
+      if (job.stopReq) break;
       let checks = [];
       try { checks = poseChecks(skin, cur, rig, floor, mesh, new Set(joins(cur, others, ctx).found.map((x) => x.frame))); } catch { /* замеры — подсказка, не обязаловка */ }
       checks.push(...joinNotes(joins(cur, others, ctx), named, motion.lost));
-      r = await ask(reviewPrompt(png, frames, checks, cur), 4);
+      r = await ask(reviewPrompt(png, frames, checks, cur, seams), 8);
       if (!r.ok || job.stopReq) break;
-      const fix = /```/.test(r.reply || '') ? parseMotion(r.reply, ctx, cur, others) : null;
+      const notes = parseCheck(r.reply);
+      if (seams) seen.push({ round, holes: seams.holes, notes });
+      const fix = /```(?!check)/.test(String(r.reply || '').replace(/```check[\s\S]*?```/g, '')) ? parseMotion(String(r.reply).replace(/```check[\s\S]*?```/g, ''), ctx, cur, others) : null;
       said.push(say(r.reply));
       if (!fix) break;                       // агент доволен — движение остаётся
       motion = fix;
@@ -873,12 +976,24 @@ async function runMotion({ name, d, clipId, clip, ctx, job, prompt, model, other
       if (mesh) lift = settleSoles(mesh, cur, ctx, floor, new Set(join.map((x) => x.frame)));
       if (lift) writeJson(file, cur);
     } catch { /* движение остаётся как есть */ }
+    // Агент правил после последней проверки (или таз подняла программа) — замер
+    // стыков повторяем по готовому движению: в ответе должно быть то, что вышло.
+    if (seams && seamsOf !== JSON.stringify(cur.keys) && !job.stopReq) {
+      try { seams = await lookAtSeams(skin, cur, sheetFrames(cur), cwd, 'final'); } catch { /* останется прежний замер */ }
+    }
+    if (seams) {
+      job.selfCheck = {
+        frames: seams.frames, sides: seams.sides, close_ups: seams.places, backfaces: 'magenta', rounds: seen.length,
+        found: seen.flatMap((x) => (x.notes || []).map((n) => ({ round: x.round, ...n }))),
+        holes_before: seen[0]?.holes || [], holes_left: seams.holes,
+      };
+    }
     job.cost = load().claude.mode === 'api' ? cost : undefined;   // по подписке — только оценка, не показываем
     job.reply = said.filter(Boolean).join('\n\n').slice(0, 2600);
     job.state = 'done';
     if (join.length) job.joins = join;
     if (lift) job.lift = +(lift * 100).toFixed(1);
-    chatAdd(name, clipId, { role: 'agent', text: job.reply, cost: job.cost, joins: job.joins, lift: job.lift });
+    chatAdd(name, clipId, { role: 'agent', text: job.reply, cost: job.cost, joins: job.joins, lift: job.lift, selfCheck: job.selfCheck });
   } finally {
     job.phase = null;
     fs.rmSync(cwd, { recursive: true, force: true });
@@ -897,16 +1012,32 @@ function joinNotes({ found, all }, named, lost = []) {
   return out;
 }
 
-function reviewPrompt(png, frames, checks, clip) {
+function seamsPrompt(seams) {
+  if (!seams) return '';
+  const names = (list) => list.map((x) => `${x} (${LOOK[x] || x})`).join(', ');
+  return `
+Стыки одежды — ещё ${seams.close ? 'два листа, открой оба' : 'лист, открой его'}. Строки — те же кадры; изнанка граней закрашена ярко-пурпурным.
+- ${seams.all} — столбцы: ${names(seams.sides)}.${seams.close ? `
+- ${seams.close} — крупно, столбцы: ${names(seams.places)}.` : ''}
+Замер изнанки (доля клетки; в скобках — сколько видно в покое, это свойство самой модели): ${seams.holes.length ? seams.holes.map((h) => `${LOOK[h.place] || h.place}, кадр ${h.frame} — ${h.backface_percent}% (${h.at_rest_percent}%)`).join('; ') : 'нигде не больше, чем в покое'}.
+Ищи две беды: пурпурное пятно, которого нет в покое, — слои одежды разошлись; часть вошла в другую — рука в корпус, бедро в сумку, подбородок в воротник. Нашёл — поправь позу до ответа: меньше поворот плеча или бедра, часть движения отдай ключице, груди, тазу. Замысел движения при этом сохрани.
+`;
+}
+
+function reviewPrompt(png, frames, checks, clip, seams = null) {
   return `Вот твоё движение глазами — лист кадров: ${png}
 Открой его инструментом Read. Строки сверху вниз — кадры ${frames.join(', ')} из ${clip.frames}; столбцы слева направо — спереди, сбоку (правый бок персонажа, он смотрит вправо), сзади. Серая плоскость — пол.
 
 Замеры позы по всем кадрам:
 ${checks.length ? checks.map((x) => '- ' + x).join('\n') : '- нет'}
-
+${seamsPrompt(seams)}
 Проверь движение по своему списку правил — особенно вид спереди и сзади: руки вдоль тела, а не разведены; ноги под тазом, не в раскорячку; стопы на полу; суставы гнутся в своих пределах; противоход рук и ног.
 - Всё хорошо — ответь одной-двумя фразами, что проверил, без блока json.
-- Есть что поправить — исправь и верни движение целиком тем же блоком \`\`\`json, а перед ним одной-двумя фразами скажи, что поправил.`;
+- Есть что поправить — исправь и верни движение целиком тем же блоком \`\`\`json, а перед ним одной-двумя фразами скажи, что поправил.${seams ? `
+- В самом конце, в любом случае, — блок \`\`\`check: что посмотрел крупно и что нашёл, по строке на место, честно (не устранил — fixed: false):
+\`\`\`check
+[${seams.places.map((p) => `{"place": "${p}", "found": "чисто", "fixed": false}`).join(', ')}]
+\`\`\`` : ''}`;
 }
 
 export function agentStart(name, body = {}) {
@@ -935,7 +1066,7 @@ export function agentStart(name, body = {}) {
 export function agentJob(name, id) {
   const j = jobs.get(id);
   if (!j || j.name !== name) throw new UserError('animBadClip');
-  return { id: j.id, clip: j.clip, state: j.state, phase: j.phase || null, reply: j.reply, error: j.error, cost: j.cost, joins: j.joins, lift: j.lift, t0: j.t0, age: Date.now() - j.t0 };
+  return { id: j.id, clip: j.clip, state: j.state, phase: j.phase || null, reply: j.reply, error: j.error, cost: j.cost, joins: j.joins, lift: j.lift, selfCheck: j.selfCheck, t0: j.t0, age: Date.now() - j.t0 };
 }
 
 // Что сейчас делает агент по этой модели (страницу могли закрыть и открыть).

@@ -32,6 +32,8 @@ const DEFAULT_FOLDERS = ['~/AI_Projects/X_Project/Refs'];
 const MAX_BODY = 1 << 20;
 const MAX_REF_BYTES = 25 * 1024 * 1024;
 const REF_EXT = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' };
+const MODEL_EXT = ['.glb', '.gltf', '.fbx', '.obj'];
+const MAX_PAINT_BYTES = 200 * 1024 * 1024;      // проект 3DPainter уходит странице строкой
 const FORMATS = ['glb', 'fbx', 'obj', 'blend'];
 
 const INSTRUCTIONS =
@@ -52,13 +54,35 @@ const INSTRUCTIONS =
   '(repeat until finished:true) → motion_sheet or screenshot_motion to check → export_animation {folder}. The ' +
   'animator sees the other motions of the same pack: name them in the text to start or end with their pose; ' +
   '`joins` in the answer is measured by the app. The motion agent and the modeling agent share one slot. ' +
+  'Files from disk, without file dialogs: open_model_file (.glb .gltf .fbx .obj), open_from_painter (.3dpaint; ' +
+  'save_to_painter then writes back into that project), replace_model_file (a new version of the same mesh, e.g. ' +
+  'now painted: skeleton, binding and motions stay). Check motions closely: screenshot_motion and motion_sheet take ' +
+  'view "bottom", orbit, focus on a bone, width/height and backfaces:"magenta" (any magenta spot is a hole or an ' +
+  'inside-out face). ' +
   '"Improve model", drawing a skeleton bone by bone and editing single keys are not available here.';
 
 // Общие поля инструментов анимации.
-const VIEWS = ['front', 'q34', 'right', 'back', 'left', 'top'];
+const VIEWS = ['front', 'q34', 'right', 'back', 'left', 'top', 'bottom'];
 const M_MODEL = { type: 'string', description: 'Finished model name (folder in out/). Default: the open model.' };
 const M_MOTION = { type: 'string', description: 'Motion name or id. Default: the open motion.' };
 const M_VIEW = { type: 'string', enum: VIEWS, description: 'Camera side; q34 — three-quarter.' };
+const M_MODE = { type: 'string', enum: ['material', 'clay', 'wire'], description: 'Display mode. Default: material for a textured model, else the current one.' };
+// Камера и вид — общие для снимков анимации.
+const XYZ = { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 };
+const M_CAMERA = {
+  orbit: { type: 'object', description: 'Any camera angle instead of view, degrees: yaw 0 — front, 90 — same side as "right", 180 — back; pitch above 0 — from above, below 0 — from below.', properties: { yaw: { type: 'number' }, pitch: { type: 'number' } } },
+  focus: {
+    type: 'object',
+    description: 'Close-up; the camera keeps its direction. bone — around the start of a bone (LeftUpperArm — armpit, Neck, Hips); or box — in metres of the model (X to the character\'s left, Y up, Z forward).',
+    properties: { bone: { type: 'string' }, box: { type: 'object', properties: { min: XYZ, max: XYZ }, required: ['min', 'max'] }, margin: { type: 'number', minimum: 0, maximum: 10, description: 'Extra space around, metres (default 0).' } },
+  },
+  width: { type: 'integer', minimum: 64, maximum: 2048, description: 'Picture width, pixels.' },
+  height: { type: 'integer', minimum: 64, maximum: 2048, description: 'Picture height, pixels.' },
+  mode: M_MODE,
+  backfaces: { type: 'string', enum: ['magenta'], description: 'Paint the back sides of faces bright magenta: a hole between clothing layers or an inside-out face shows at once.' },
+};
+const M_NAME = { type: 'string', description: 'Model name in "Finished models" (latin letters, digits, _ - .). Default: the file name.' };
+const M_REPLACE = { type: 'boolean', description: 'Replace a model that already has this name; the old one goes to the Trash. Default false — a taken name is an error.' };
 const M_POINTS = (description, minItems, maxItems) => ({
   type: 'object', description,
   properties: Object.fromEntries([['chin', 'chin (neck meets head)'], ['wrist', 'wrist of either hand'], ['elbow', 'elbow of either arm'], ['knee', 'knee of either leg'], ['groin', 'groin']]
@@ -201,8 +225,8 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        view: { type: 'string', enum: ['front', 'q34', 'right', 'back', 'left', 'top'], description: 'Camera side; q34 — three-quarter. Default: keep the current camera.' },
-        mode: { type: 'string', enum: ['material', 'clay', 'wire', 'normals'], description: 'Display mode. Default: keep the current one.' },
+        view: { type: 'string', enum: VIEWS, description: 'Camera side; q34 — three-quarter. Default: keep the current camera.' },
+        mode: { type: 'string', enum: ['material', 'clay', 'wire', 'normals'], description: 'Display mode. Default: material for a textured model, else the current one.' },
       },
     },
   },
@@ -224,8 +248,23 @@ const TOOLS = [
     },
   },
   {
+    name: 'open_model_file',
+    description: 'Open a model file from disk by absolute path, without a file dialog: it appears in "Finished models" and opens on its "Animations" tab. Taken as it is: metres, floor, UVs, texture and materials; a skeleton and motions in the file become the app\'s own. Answers like open_animation plus has_texture, materials, has_skeleton, has_motions.',
+    inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'Absolute path to a .glb, .gltf, .fbx or .obj file, inside a folder allowed in Settings ▸ Claude access.' }, name: M_NAME, replace: M_REPLACE }, required: ['path'] },
+  },
+  {
+    name: 'open_from_painter',
+    description: 'Open a 3DPainter project (.3dpaint) by absolute path as a painted finished model, with the skeleton and motions stored in it. The app remembers the project: save_to_painter without a folder writes back into the same file. The same project opened again updates the paint of its model and keeps its skeleton and motions. If the file name is taken by another model and `name` is not given, a free name is used and returned.',
+    inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'Absolute path to a .3dpaint file, inside an allowed folder.' }, name: M_NAME, replace: M_REPLACE }, required: ['path'] },
+  },
+  {
+    name: 'replace_model_file',
+    description: 'Put a new version of the same mesh (same vertices, faces and UVs — e.g. now painted) in place of the file of a finished model. Skeleton, binding and all motions stay. A different mesh is refused with a report of what differs, and nothing changes. A .3dpaint project works too and is then remembered for save_to_painter. The previous file is kept in runs/replaced/.',
+    inputSchema: { type: 'object', properties: { model: M_MODEL, path: { type: 'string', description: 'Absolute path to a .glb, .gltf, .fbx, .obj or .3dpaint file, inside an allowed folder.' } }, required: ['path'] },
+  },
+  {
     name: 'open_animation',
-    description: 'Open a finished model on its "Animations" tab. Returns the stage (points / skeleton / bound), bone count and names, the five points of a human skeleton (pass them to build_skeleton to rebuild it in place), height, packs, motions with lengths, and stretch warnings.',
+    description: 'Open a finished model on its "Animations" tab. Returns the stage (points / skeleton / bound), bone count and names, the five points of a human skeleton (pass them to build_skeleton to rebuild it in place), height, packs, motions with lengths, stretch warnings, and has_texture, materials, has_skeleton, has_motions. After binding, bind_report.details lists every separate piece of the mesh and the bones that hold it (whole:true — a rigid thing such as a knife or a buckle, one weight set).',
     inputSchema: { type: 'object', properties: { model: M_MODEL } },
   },
   {
@@ -243,7 +282,7 @@ const TOOLS = [
   },
   {
     name: 'bind_skeleton',
-    description: 'Press "Bind": Blender calculates weights (seconds to a few minutes) and the tool waits for it. Returns bone count and names, the bind report and stretch warnings over all motions.',
+    description: 'Press "Bind": Blender calculates weights (seconds to a few minutes) and the tool waits for it. Things that do not wrap a bone (knife, bag, buckles) follow as a whole what they hang on. Returns bone count and names, the bind report with details per piece of the mesh (held_by: bone shares) and stretch warnings over all motions.',
     inputSchema: { type: 'object', properties: { model: M_MODEL } },
   },
   {
@@ -251,7 +290,7 @@ const TOOLS = [
     description: 'Bend test of the bound model: arms, legs, body and fingers bend at once. Returns a PNG.',
     inputSchema: {
       type: 'object',
-      properties: { model: M_MODEL, amount: { type: 'number', minimum: 0, maximum: 1, description: 'How far to bend, 0–1 (default 1).' }, view: M_VIEW },
+      properties: { model: M_MODEL, amount: { type: 'number', minimum: 0, maximum: 1, description: 'How far to bend, 0–1 (default 1).' }, view: M_VIEW, ...M_CAMERA },
     },
   },
   {
@@ -295,7 +334,7 @@ const TOOLS = [
   },
   {
     name: 'wait_for_animator',
-    description: 'Wait until the motion agent finishes, at most timeout_s seconds. Returns finished, its reply, joins (frames that match other motions exactly, measured by the app), hips_moved_cm (how far the app itself raised or, if negative, lowered the hips to put the soles on the floor), mesh stretch and the lowest sole point.',
+    description: 'Wait until the motion agent finishes, at most timeout_s seconds. Returns finished, its reply, joins (frames that match other motions exactly, measured by the app), hips_moved_cm (how far the app itself raised or, if negative, lowered the hips to put the soles on the floor), mesh stretch, the lowest sole point, and self_check — what the agent looked at (sides, close-ups, back faces) and what it found.',
     inputSchema: { type: 'object', properties: { timeout_s: { type: 'number', minimum: 1, maximum: 120, description: 'Max wait in seconds (1–120, default 60).' } } },
   },
   {
@@ -310,10 +349,10 @@ const TOOLS = [
   },
   {
     name: 'screenshot_motion',
-    description: 'PNG of the model in a motion at a given frame, from a given side.',
+    description: 'PNG of the model in a motion at a given frame: from any side (also from below), whole or close up, up to 2048 px, with its paint; backfaces:"magenta" shows holes.',
     inputSchema: {
       type: 'object',
-      properties: { model: M_MODEL, motion: M_MOTION, frame: { type: 'number', minimum: 0, description: 'Frame (default 0).' }, view: M_VIEW, bones: { type: 'boolean', description: 'Draw bones over the model (default false).' } },
+      properties: { model: M_MODEL, motion: M_MOTION, frame: { type: 'number', minimum: 0, description: 'Frame (default 0).' }, view: M_VIEW, bones: { type: 'boolean', description: 'Draw bones over the model (default false).' }, ...M_CAMERA },
     },
   },
   {
@@ -323,8 +362,11 @@ const TOOLS = [
       type: 'object',
       properties: {
         model: M_MODEL, motion: M_MOTION,
-        frames: { type: 'array', items: { type: 'number' }, maxItems: 12, description: 'Frames; default — six evenly spread.' },
-        views: { type: 'array', items: { type: 'string', enum: VIEWS }, maxItems: 4, description: 'Sides; default front, right, back.' },
+        frames: { type: 'array', items: { type: 'number' }, maxItems: 24, description: 'Frames, up to 24; default — six evenly spread.' },
+        views: { type: 'array', items: { type: 'string', enum: VIEWS }, maxItems: 6, description: 'Sides, up to 6; default front, right, back.' },
+        ...M_CAMERA,
+        width: { type: 'integer', minimum: 64, maximum: 2048, description: 'Largest width of the whole sheet, pixels (default 1560).' },
+        height: { type: 'integer', minimum: 64, maximum: 2048, description: 'Largest height of the whole sheet, pixels (default 2048).' },
       },
     },
   },
@@ -346,16 +388,15 @@ const TOOLS = [
   },
   {
     name: 'save_to_painter',
-    description: '"Save to 3DPainter": write the .3dpaint project of a model that came from 3DPainter, with the skeleton and motions added; layers and face stay as they were.',
+    description: '"Save to 3DPainter": write the .3dpaint project of a model that came from 3DPainter, with the skeleton and motions added; layers and face stay as they were. Without folder — into the project it was opened from (or last saved to); that file exists, so overwrite:true is needed.',
     inputSchema: {
       type: 'object',
       properties: {
         model: M_MODEL,
-        folder: { type: 'string', description: 'Absolute destination folder, inside a folder allowed in Settings ▸ Claude access.' },
+        folder: { type: 'string', description: 'Absolute destination folder, inside a folder allowed in Settings ▸ Claude access. Default: the original project file.' },
         file_name: { type: 'string', description: 'File name. Default: the name of the original project.' },
         overwrite: { type: 'boolean', description: 'Replace an existing file. Default false.' },
       },
-      required: ['folder'],
     },
   },
   {
@@ -598,6 +639,9 @@ class McpServer {
         case 'export_model': return await this._export(args);
         case 'export_animation': return await this._exportAnim(args);
         case 'save_to_painter': return await this._savePaint(args);
+        case 'open_model_file': return await this._openFile(args);
+        case 'open_from_painter': return await this._openPaint(args);
+        case 'replace_model_file': return await this._replaceFile(args);
         case 'open_animation': case 'build_skeleton': case 'list_motions': case 'create_motion': case 'ask_animator':
           return text(await this._page(name, args, 240));          // первый раз модель готовит Blender
         case 'bind_skeleton': return text(await this._page(name, args, 330));
@@ -761,14 +805,71 @@ class McpServer {
     }
   }
 
+  // Файл, который просят открыть: абсолютный путь, разрешённая папка, нужное расширение.
+  _source(p, exts) {
+    if (typeof p !== 'string' || !path.isAbsolute(expand(p))) return { error: 'path must be an absolute file path.' };
+    const real = this.allowed(p);
+    if (!real) return { error: this.deniedText(p) };
+    const ext = path.extname(real).toLowerCase();
+    if (!exts.includes(ext)) return { error: `Wrong file type: ${path.basename(real)}. Expected ${exts.join(', ')}.` };
+    let st;
+    try { st = fs.statSync(real); } catch { return { error: `File not found: ${p}` }; }
+    if (!st.isFile()) return { error: `Not a file: ${p}` };
+    if (ext === '.3dpaint' && st.size > MAX_PAINT_BYTES) return { error: `The project is too large (over ${MAX_PAINT_BYTES >> 20} MB): ${p}` };
+    return { real, ext, size: st.size };
+  }
+
+  _named(args) {
+    if (args.name != null && (typeof args.name !== 'string' || !args.name.trim())) return 'name must be a non-empty string.';
+    return null;
+  }
+
+  async _openFile(args) {
+    const src = this._source(args.path, MODEL_EXT);
+    if (src.error) return fail(src.error.includes('Wrong file type') && /\.3dpaint$/i.test(args.path) ? 'This is a 3DPainter project: use open_from_painter.' : src.error);
+    const bad = this._named(args);
+    if (bad) return fail(bad);
+    return text(await this._page('open_model_file', { path: src.real, name: args.name?.trim(), replace: args.replace === true }, 420));
+  }
+
+  async _openPaint(args) {
+    const src = this._source(args.path, ['.3dpaint']);
+    if (src.error) return fail(src.error);
+    const bad = this._named(args);
+    if (bad) return fail(bad);
+    return text(await this._page('open_from_painter', {
+      data: fs.readFileSync(src.real).toString('base64'), file: path.basename(src.real), source: src.real,
+      name: args.name?.trim(), replace: args.replace === true,
+    }, 420));
+  }
+
+  async _replaceFile(args) {
+    const src = this._source(args.path, [...MODEL_EXT, '.3dpaint']);
+    if (src.error) return fail(src.error);
+    const paint = src.ext === '.3dpaint' ? { data: fs.readFileSync(src.real).toString('base64'), file: path.basename(src.real) } : {};
+    return text(await this._page('replace_model_file', { model: args.model, path: src.real, ...paint }, 420));
+  }
+
   async _savePaint(args) {
-    const to = this._target(args);
+    if (args.folder == null && args.file_name != null) return fail('file_name needs folder. Without both the project is saved where it came from.');
+    const to = args.folder != null ? this._target(args) : {};
     if (to.error) return fail(to.error);
     const src = await this._page('paint_prepare', { model: args.model }, 240);
-    let name = args.file_name || path.basename(src.file || `${src.name}.3dpaint`);
-    if (!/\.3dpaint$/i.test(name)) name += '.3dpaint';
-    const dst = path.join(to.dir, name);
+    let dst;
+    if (to.dir) {
+      let name = args.file_name || path.basename(src.file || `${src.name}.3dpaint`);
+      if (!/\.3dpaint$/i.test(name)) name += '.3dpaint';
+      dst = path.join(to.dir, name);
+    } else {
+      if (!src.home) return fail('The app does not know which project file this model came from. Pass folder.');
+      dst = this.allowed(src.home);
+      if (!dst) return fail(this.deniedText(src.home));
+    }
     if (fs.existsSync(dst) && args.overwrite !== true) return fail(`File exists: ${dst}. Pass overwrite:true to replace it.`);
+    // В 3DPainter рисовали дальше — наша копия старее, и новые слои пропали бы.
+    if (fs.existsSync(dst) && (src.changed || []).some((p) => realPath(p) === realPath(dst))) {
+      return fail(`Not saved: ${dst} was changed after it was opened here, and its newer layers would be lost. Call open_from_painter on it again (skeleton and motions stay), then save_to_painter.`);
+    }
     const buf = fs.readFileSync(path.join(this.workspace(), src.project));
     this._write(dst, buf);
     await this._page('paint_saved', { name: src.name, path: dst }, 10).catch(() => {});

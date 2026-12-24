@@ -100,6 +100,11 @@ reference from four angles, and export to `.blend` + GLB.
   **Mitten fingers**: one button adds two bones per hand — the four fingers
   together and the thumb — placed by the shape of the hand, so a character can
   make a fist or hold something; "Human from points" adds them by itself.
+  Hair and the head never follow the arms. After binding and after every motion
+  the app measures how far the mesh stretches in every frame and warns when it
+  does; the soles are kept on the floor, and a motion can start or end exactly
+  in the pose of another one — the app checks the match and says so.
+  Everything exported is in real metres and stands on the floor.
   Binding a model made of many pieces (jacket, shirt, belt, trousers) computes
   the weights on one solid shell around the whole body and evens them out
   between touching parts, so clothes no longer tear apart when the body bends.
@@ -244,9 +249,20 @@ Tools: `get_state`, `list_tasks`, `list_models`, `open_task`, `open_model`,
 `new_task`, `fill_task_form`, `add_references`, `start_task`, `send_message`,
 `approve_spec`, `stop_task`, `wait_for_task`, `get_messages`, `get_spec`,
 `screenshot_window`, `screenshot_viewport`, `export_model`, `mark_done`,
-`delete_task` (only with `confirm: true`), `blender_status`. The paid
-generator, animation, "Improve model" and the Painter bridge are not exposed.
-Test: `node tests/mcp-chain.mjs` (own temp folder, a stand-in agent).
+`delete_task` (only with `confirm: true`), `blender_status`.
+
+Animation of a finished model: `open_animation`, `build_skeleton` (five points
+in metres or in screenshot pixels), `bind_skeleton`, `bend_check`,
+`list_motions`, `create_motion`, `delete_motion`, `ask_animator`,
+`wait_for_animator`, `stop_animator`, `get_motion_messages`,
+`screenshot_motion`, `motion_sheet`, `export_animation` (GLB, FBX, .blend into
+a folder), `save_to_painter`.
+
+`fill_task_form` also fills the whole paid generator form and returns the
+price, but the paid button is pressed only by you, in the window. "Improve
+model", drawing bones one by one and editing single keys are not exposed.
+Tests: `node tests/mcp-chain.mjs` and `node tests/mcp-anim.mjs` (own temp
+folder, a stand-in agent; the second one needs Blender and a finished model).
 
 ## Project layout
 
@@ -256,7 +272,7 @@ src/           the page: viewer (three.js), marks, task form, chat, settings
 electron/      desktop shell — starts the server and shows its page; MCP server (mcp.cjs)
 kit/           pipeline kit copied into a workspace
 scripts/       icon preparation, dictionary check
-tests/         MCP chain test with a stand-in agent
+tests/         MCP tests with a stand-in agent
 build/         app icon
 ```
 

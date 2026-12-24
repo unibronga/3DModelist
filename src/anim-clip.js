@@ -10,6 +10,9 @@ import * as THREE from 'three';
 export const EASES = ['smooth', 'linear', 'step'];
 const ease = (e, k) => (e === 'step' ? 0 : e === 'linear' ? k : k * k * (3 - 2 * k));
 
+// Имя клипа в выгрузке: без пробелов, по кругу — с «-loop» (так ждёт Godot).
+export const exportName = (clip) => clip.name.trim().replace(/\s+/g, '_') + (clip.loop ? '-loop' : '');
+
 export function newClip({ name, pack, fps = 30, frames = 30 }) {
   return { id: 'c' + Date.now().toString(36), name, pack, fps, frames, loop: true, created: Date.now(), keys: {} };
 }
@@ -101,6 +104,6 @@ export function bake(clip, boneNames) {
     tracks.push(new THREE.QuaternionKeyframeTrack(`${bone}.quaternion`, times, q));
     if (p) tracks.push(new THREE.VectorKeyframeTrack(`${bone}.position`, times, p));
   }
-  const name = clip.name.trim().replace(/\s+/g, '_') + (clip.loop ? '-loop' : '');
+  const name = exportName(clip);
   return new THREE.AnimationClip(name, clip.frames / clip.fps, tracks);
 }

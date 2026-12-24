@@ -103,9 +103,11 @@ export { lerp };
 // ── пальцы варежкой ─────────────────────────────────────────────────────────
 // Две кости на кисть: четыре пальца вместе (Fingers) и большой (Thumb) — хватит,
 // чтобы сжать кулак и взять предмет. Места — по форме самой кисти: точки
-// модели за запястьем, одним куском с ладонью. Кончики пальцев — дальше всего
-// по оси кисти, большой палец — дальше всего вперёд (в A-позе ладони смотрят
-// к телу, большие пальцы — вперёд, на +Z).
+// модели за запястьем, одним куском с ладонью. Кончики пальцев ищем по
+// поверхности: это места, дальше которых от запястья идти некуда. Большой
+// палец — кончик, что ближе к запястью и в стороне от остальных. Направление не
+// угадываем: у одних моделей он смотрит вперёд, у других — к бедру (merc_1:
+// правило «вперёд» принимало за палец браслет и теряло левую кисть).
 //
 // pts — точки модели [x,y,z], tris — тройки номеров точек (для кусков),
 // wrist/handEnd — сустав запястья и прежний конец кисти.
@@ -119,45 +121,92 @@ export function handFingers(pts, tris, wrist, handEnd) {
   const radial = (p) => len(sub(sub(p, wrist), mul(axis, tOf(p))));
   // Область кисти: за запястьем, не дальше трёх длин кисти, недалеко от оси.
   const inRegion = (p) => { const tt = tOf(p); return tt > -0.05 * L0 && tt < 3 * L0 && radial(p) < 1.4 * L0; };
-  // Куски — по общим точкам (сетка разрезана по швам: склеиваем по месту).
-  const key = (p) => p.map((v) => Math.round(v * 2000)).join(',');
-  const id = new Map();
-  const ids = pts.map((p) => { const k = key(p); if (!id.has(k)) id.set(k, id.size); return id.get(k); });
-  const parent = Array.from({ length: id.size }, (_, i) => i);
-  const find = (a) => { while (parent[a] !== a) a = parent[a] = parent[parent[a]]; return a; };
+  // Сетка разрезана по швам: точки в одном месте — одна вершина (по размеру кисти).
+  const q = 2000 / L0;
+  const ids = new Map();
+  const verts = [];
+  const near = [];
+  const vid = (p) => {
+    const k = p.map((v) => Math.round(v * q / 10)).join(',');
+    if (!ids.has(k)) { ids.set(k, verts.length); verts.push(p); near.push(new Map()); }
+    return ids.get(k);
+  };
   for (let i = 0; i < tris.length; i += 3) {
-    const [a, b, c] = [tris[i], tris[i + 1], tris[i + 2]];
-    if (!inRegion(pts[a]) || !inRegion(pts[b]) || !inRegion(pts[c])) continue;
-    const ra = find(ids[a]);
-    parent[find(ids[b])] = ra;
-    parent[find(ids[c])] = ra;
+    const tri = [pts[tris[i]], pts[tris[i + 1]], pts[tris[i + 2]]];
+    if (!tri.every(inRegion)) continue;
+    const v = tri.map(vid);
+    for (const [a, b] of [[0, 1], [1, 2], [2, 0]]) {
+      if (v[a] === v[b]) continue;
+      const d = len(sub(tri[a], tri[b]));
+      near[v[a]].set(v[b], d);
+      near[v[b]].set(v[a], d);
+    }
   }
-  // Ладонь — кусок у середины кисти.
+  if (!verts.length) return null;
+  // Кисть — всё, что связано с точкой у середины ладони.
   const palm = add(wrist, mul(axis, L0 * 0.5));
-  let best = -1, bd = Infinity;
-  pts.forEach((p, i) => { if (inRegion(p)) { const d = len(sub(p, palm)); if (d < bd) { bd = d; best = i; } } });
-  if (best < 0) return null;
-  const root = find(ids[best]);
-  const hand = pts.filter((p, i) => inRegion(p) && find(ids[i]) === root);
+  const start = verts.reduce((m, p, i) => (len(sub(p, palm)) < len(sub(verts[m], palm)) ? i : m), 0);
+  const hand = [];
+  const seen = new Set([start]);
+  for (const stack = [start]; stack.length;) {
+    const i = stack.pop();
+    hand.push(i);
+    for (const j of near[i].keys()) if (!seen.has(j)) { seen.add(j); stack.push(j); }
+  }
   if (hand.length < 12) return null;
-  const T = Math.max(...hand.map(tOf));
+  const T = Math.max(...hand.map((i) => tOf(verts[i])));
   if (!(T > 0.3 * L0)) return null;
-  const mean = (list) => mul(list.reduce((s, p) => add(s, p), [0, 0, 0]), 1 / list.length);
-  const slab = (a, b) => { const s = hand.filter((p) => { const tt = tOf(p) / T; return tt >= a && tt <= b; }); return s.length ? s : null; };
-  const knuckleSlab = slab(0.42, 0.56);
-  const tipSlab = slab(0.88, 1);
-  if (!knuckleSlab || !tipSlab) return null;
-  const knuckle = mean(knuckleSlab);
-  const fingersEnd = mean(tipSlab);
-  // Большой палец — вперёд, поперёк оси кисти.
-  let f = [0, 0, 1];
-  f = norm(sub(f, mul(axis, dot(f, axis))));
-  const side = slab(0.08, 0.8) || hand;
-  const thumbEnd = side.reduce((m, p) => (dot(p, f) > dot(m, f) ? p : m), side[0]);
-  const baseSlab = slab(0.05, 0.3) || side;
-  const baseC = mean(baseSlab);
-  const reach = Math.max(...baseSlab.map((p) => dot(sub(p, baseC), f)));
-  const thumb = add(baseC, mul(f, reach * 0.6));
+  const mean = (list) => mul(list.reduce((s, i) => add(s, verts[i]), [0, 0, 0]), 1 / list.length);
+  const slab = (a, b) => { const s = hand.filter((i) => { const tt = tOf(verts[i]) / T; return tt >= a && tt <= b; }); return s.length ? s : null; };
+
+  // Путь по поверхности от запястья до каждой точки кисти.
+  const dist = new Map(hand.map((i) => [i, tOf(verts[i]) < 0.12 * T ? 0 : Infinity]));
+  const prev = new Map();
+  for (const todo = new Set(hand); todo.size;) {
+    let i = -1;
+    for (const k of todo) if (i < 0 || dist.get(k) < dist.get(i)) i = k;
+    todo.delete(i);
+    if (dist.get(i) === Infinity) break;
+    for (const [j, d] of near[i]) if (dist.get(i) + d < dist.get(j)) { dist.set(j, dist.get(i) + d); prev.set(j, i); }
+  }
+  // Кончики: дальше соседей от запястья; близкие (один палец) — в один.
+  const far = Math.max(...hand.map((i) => dist.get(i)).filter(Number.isFinite));
+  const tips = [];
+  for (const i of hand.filter((k) => dist.get(k) > 0.3 * far && Number.isFinite(dist.get(k))
+    && [...near[k].keys()].every((j) => dist.get(j) <= dist.get(k))).sort((a, b) => dist.get(b) - dist.get(a))) {
+    if (tips.every((k) => len(sub(verts[k], verts[i])) > 0.14 * T)) tips.push(i);
+  }
+
+  const long = tips.filter((i) => tOf(verts[i]) > 0.75 * T);
+  const tipC = long.length ? mean(long) : mean(slab(0.88, 1) || hand);
+  // Большой палец: кончается раньше остальных, в стороне от них. Из нескольких — самый в стороне.
+  const aside = (i) => { const d = sub(verts[i], tipC); return len(sub(d, mul(axis, dot(d, axis)))); };
+  const cand = tips.filter((i) => { const tt = tOf(verts[i]) / T; return tt > 0.25 && tt < 0.9 && aside(i) > 0.2 * T && !long.slice(0, 1).includes(i); })
+    .sort((a, b) => aside(b) - aside(a));
+  if (!cand.length) return null;
+  const tip = cand[0];
+  // Основание пальца — назад по поверхности от кончика; внутрь — середина точек рядом.
+  let base = tip;
+  const back = Math.min(0.5 * T, dist.get(tip) * 0.75);
+  while (prev.has(base) && dist.get(tip) - dist.get(base) < back) base = prev.get(base);
+  const round = (at, r) => { const s = hand.filter((i) => len(sub(verts[i], at)) < r); return s.length > 2 ? mean(s) : at; };
+  const thumb = round(verts[base], 0.2 * T);
+  const thumbEnd = round(verts[tip], 0.08 * T);
   if (len(sub(thumbEnd, thumb)) < 0.15 * L0) return null;
-  return { knuckle, fingersEnd, thumb, thumbEnd };
+
+  // Четыре пальца: костяшки — середина ладони без большого, конец — у кончиков.
+  const free = (list) => { const s = list?.filter((i) => len(sub(verts[i], verts[tip])) > 0.25 * T); return s?.length ? s : list; };
+  const knuckleSlab = free(slab(0.42, 0.58));
+  const tipSlab = free(slab(0.88, 1));
+  if (!knuckleSlab || !tipSlab) return null;
+  return { knuckle: mean(knuckleSlab), fingersEnd: long.length > 1 ? mean(long.filter((i) => i !== tip)) : mean(tipSlab), thumb, thumbEnd };
+}
+
+// Пальцы обеих кистей «Человека». Одна не нашлась (кисть закрыта, сетка
+// рваная) — берём зеркально с другой: у скелета всегда обе или ни одной.
+export function bothFingers(pts, tris, joints, cx) {
+  const L = handFingers(pts, tris, joints['wrist.L'], joints['handEnd.L']);
+  const R = handFingers(pts, tris, joints['wrist.R'], joints['handEnd.R']);
+  const flip = (r) => r && Object.fromEntries(Object.entries(r).map(([k, p]) => [k, mirror(p, cx)]));
+  return { L: L || flip(R), R: R || flip(L) };
 }

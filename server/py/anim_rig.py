@@ -10,6 +10,8 @@
 # (см. ниже) и переносим. Вершины, что всё равно остались без кости, берёт
 # ближайшая кость.
 
+import heapq
+import re
 import sys
 import json
 import bpy
@@ -274,6 +276,196 @@ def seg_dist(p, a, b):
     return (p - a.lerp(b, t)).length
 
 
+# ── рука держит только руку ────────────────────────────────────────────────
+# Веса считаются по близости в пространстве, и рука забирает то, что просто
+# рядом висит: кончики волос у плеча, край жилетки у локтя. Рука вверх — они
+# вытягиваются шипами (merc_1, 23.12: рёбра растягивались в 10 раз). У «Человека»
+# поэтому вес рук и плеч чистим по самой сетке:
+#   голова  — выше подбородка рук нет; от шеи до подбородка — нет у островков,
+#             что не связаны с руками ниже шеи (прядь у щеки; воротник и плечи
+#             куртки связаны — их не трогаем); отдельный кусок, который почти
+#             целиком держит голова (длинные волосы), — тоже без рук;
+#   тело    — вес руки остаётся, пока до неё недалеко по поверхности: до края
+#             жилетки от рукава — через подмышку, хотя локоть в двух сантиметрах;
+#   вещи    — отдельный кусок (сумка, ножны, ремень), который предплечье и кисть
+#             держат меньше чем наполовину, их не слушается вовсе.
+# Освободившийся вес — остальным костям вершины; не осталось — от соседей по
+# сетке: у пряди соседи — голова, у высокого воротника — грудь и шея.
+ARM = re.compile(r'^(Left|Right)(Shoulder|UpperArm|LowerArm|Hand|Fingers|Thumb)$')
+LIMB = re.compile(r'^(Left|Right)(UpperArm|LowerArm|Hand|Fingers|Thumb)$')
+CLAV = re.compile(r'^(Left|Right)Shoulder$')
+FORE = re.compile(r'^(Left|Right)(LowerArm|Hand|Fingers|Thumb)$')
+
+
+def calm_arms():
+    if not {'Head', 'Neck', 'LeftUpperArm', 'RightUpperArm'} <= set(bone_names):
+        return 0
+    head_of = {b['name']: gl2bl(joints[b['head']]) for b in rig['bones']}
+    chin, neck = head_of['Head'].z, head_of['Neck'].z
+    size = max(max(o.dimensions) for o in meshes)
+    ids, at, w, links, refs = {}, [], [], [], []
+    for o in meshes:
+        names = {g.index: g.name for g in o.vertex_groups if g.name in bone_names}
+        mine = []
+        for v in o.data.vertices:
+            p = o.matrix_world @ v.co
+            k = tuple(round(c / size * 20000) for c in p)       # точки на шве — одна вершина
+            if k not in ids:
+                ids[k] = len(at)
+                at.append(p)
+                w.append({names[g.group]: g.weight for g in v.groups if g.group in names and g.weight > 1e-4})
+                links.append({})
+                refs.append([])
+            mine.append(ids[k])
+            refs[ids[k]].append((o, v.index))
+        for e in o.data.edges:
+            a, b = mine[e.vertices[0]], mine[e.vertices[1]]
+            if a != b:
+                links[a][b] = links[b][a] = (at[a] - at[b]).length
+
+    def flood(start, ok):
+        seen = {start}
+        todo = [start]
+        while todo:
+            for j in links[todo.pop()]:
+                if j not in seen and ok(j):
+                    seen.add(j)
+                    todo.append(j)
+        return seen
+
+    def share(i, what):
+        return sum(x for n, x in w[i].items() if what.match(n))
+
+    touched = set()
+
+    # Убрать у вершин вес костей what (весь или долю) и раздать его остальным.
+    def drop(items, what):
+        empty = set()
+        for i, keep in items.items():
+            q = {n: x * keep if what.match(n) else x for n, x in w[i].items()}
+            q = {n: x for n, x in q.items() if x > 1e-4}
+            tot = sum(q.values())
+            if sum(x for n, x in q.items() if not what.match(n)) < 0.1 and keep < 0.5:
+                empty.add(i)
+                w[i] = {}
+            else:
+                w[i] = {n: x / tot for n, x in q.items()}
+            touched.add(i)
+        while empty:                                   # волной от края островка внутрь
+            wave = {}
+            for i in empty:
+                acc = {}
+                for j in links[i]:
+                    if j not in empty:
+                        for n, x in w[j].items():
+                            if not what.match(n):
+                                acc[n] = acc.get(n, 0) + x
+                tot = sum(acc.values())
+                if tot > 1e-4:
+                    wave[i] = {n: x / tot for n, x in acc.items()}
+            if not wave:                               # соседей нет — ближайшей кости не из рук
+                for i in empty:
+                    near = min((b for b in segs if not what.match(b[0])), key=lambda b: seg_dist(at[i], b[1], b[2]))
+                    w[i] = {near[0]: 1.0}
+                break
+            for i, q in wave.items():
+                w[i] = q
+            empty -= set(wave)
+
+    parts, seen = [], set()
+    for i in range(len(at)):
+        if i not in seen:
+            part = flood(i, lambda j: True)
+            seen |= part
+            parts.append(part)
+
+    # Голова.
+    arm = [share(i, ARM) for i in range(len(at))]
+    bad = {i for i, p in enumerate(at) if p.z > chin and arm[i] > 1e-3}
+    seen = set()
+    for i, p in enumerate(at):
+        if i in seen or i in bad or p.z <= neck or arm[i] < 0.05:
+            continue
+        isle = flood(i, lambda j: arm[j] >= 0.05 and at[j].z <= chin)
+        seen |= isle
+        if all(at[j].z > neck for j in isle) and any(w[k].get('Head', 0) > 0.5 for j in isle for k in links[j]):
+            bad |= isle
+    for part in parts:
+        if sum(w[j].get('Head', 0) for j in part) > 0.7 * len(part):
+            bad |= {j for j in part if arm[j] > 1e-3}
+    drop({i: 0.0 for i in bad}, ARM)
+
+    # Вещи.
+    for part in parts:
+        fore = {j: share(j, FORE) for j in part}
+        if sum(fore.values()) < 0.5 * len(part) and max(fore.values()) < 0.95:
+            drop({j: 0.0 for j, x in fore.items() if x > 1e-3}, FORE)
+
+    # Тело: путь по поверхности от точек, что точно на руке (плечевая кость
+    # считается отдельно — она по праву держит верх груди). До near роста вес
+    # остаётся, к far сходит на нет; путь почти прямой — это и есть рука.
+    def fade(core, what, near=0.05, far=0.12):
+        if not core:
+            return
+        way = {i: 0.0 for i in core}
+        heap = [(0.0, i) for i in core]
+        while heap:
+            d, i = heapq.heappop(heap)
+            if d > way[i]:
+                continue
+            for j, step in links[i].items():
+                if d + step < way.get(j, 1e9):
+                    way[j] = d + step
+                    heapq.heappush(heap, (d + step, j))
+        kd = KDTree(len(core))
+        for n, i in enumerate(core):
+            kd.insert(at[i], n)
+        kd.balance()
+        out = {}
+        for i, d in way.items():
+            if d <= near * size or share(i, what) < 1e-3 or d < 1.5 * kd.find(at[i])[2]:
+                continue
+            out[i] = max(0.0, 1.0 - (d / size - near) / (far - near))
+        drop(out, what)
+
+    limb = [i for i in range(len(at)) if share(i, LIMB) > 0.9]
+    fade(limb, LIMB)
+    fade(limb + [i for i in range(len(at)) if share(i, CLAV) > 0.6], CLAV)
+
+    # После чистки соседние точки могут держаться за разные кости — переход
+    # размазываем по сетке: у поправленных точек и ещё двух колец вокруг.
+    # Сами руки и голову не размываем.
+    zone = {i for i in touched if share(i, LIMB) <= 0.9 and at[i].z <= chin}
+    for _ in range(2):
+        zone |= {j for i in zone for j in links[i] if share(j, LIMB) <= 0.9 and at[j].z <= chin}
+    for _ in range(6):
+        nxt = {}
+        for i in zone:
+            acc = {n: x * 0.5 for n, x in w[i].items()}
+            pull = {j: 1.0 / max(d, 1e-3 * size) for j, d in links[i].items()}
+            tot = sum(pull.values()) or 1.0
+            for j, k in pull.items():
+                for n, x in w[j].items():
+                    acc[n] = acc.get(n, 0.0) + 0.5 * x * k / tot
+            full = sum(acc.values()) or 1.0
+            nxt[i] = {n: x / full for n, x in acc.items()}
+        for i, q in nxt.items():
+            w[i] = q
+    touched |= zone
+
+    for i in touched:
+        for o, vi in refs[i]:
+            for n in bone_names:
+                g = o.vertex_groups.get(n) or o.vertex_groups.new(name=n)
+                if w[i].get(n, 0.0) > 1e-4:
+                    g.add([vi], w[i][n], 'REPLACE')
+                else:
+                    g.remove([vi])
+    return len(touched)
+
+
+calmed = calm_arms()
+
 fixed = 0
 for o in meshes:
     for n in bone_names:
@@ -297,5 +489,5 @@ view.objects.active = arm
 bpy.ops.export_scene.gltf(filepath=dst, export_format='GLB', export_yup=True,
                           export_skins=True, export_animations=False)
 
-json.dump({'method': method, 'voxel': voxel, 'parts': parts, 'verts': total, 'missed': missed, 'fixed': fixed,
+json.dump({'method': method, 'voxel': voxel, 'parts': parts, 'verts': total, 'missed': missed, 'fixed': fixed, 'calmed': calmed, 'v': 2,
            'bones': len(bone_names)}, open(report_path, 'w', encoding='utf-8'))

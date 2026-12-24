@@ -1286,6 +1286,7 @@ kbd {
 .agent-msg.agent { align-self: flex-start; background: var(--panel-2); border: 1px solid var(--line); border-bottom-left-radius: 4px; }
 .agent-msg.error { align-self: flex-start; background: var(--bad-soft); color: var(--bad); }
 .agent-msg.working { align-self: flex-start; display: flex; align-items: center; gap: 12px; background: none; padding-left: 2px; }
+.agent-fact { margin-top: 4px; color: var(--text-3); font-size: 12px; }
 .agent-cost { margin-left: 8px; color: var(--text-3); font-size: 11px; }
 .agent-foot { display: flex; gap: 8px; align-items: flex-end; padding: 8px 12px 12px; border-top: 1px solid var(--line); }
 .agent-foot .agent-input { flex: 1; min-height: 44px; max-height: 110px; resize: vertical; }

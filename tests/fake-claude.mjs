@@ -25,6 +25,23 @@ const say = (text) => out({ type: 'assistant', message: { content: [{ type: 'tex
 const pipe = (...a) => { try { execFileSync('python3', [path.join(ws, 'tools', 'pipe'), ...a], { cwd: ws, env: { ...process.env, PIPE_NO_OPEN: '1' } }); } catch { /* табло — не главное */ } };
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Агент движений (server/anim.mjs). Нарочно ставит таз ниже пола — программа
+// должна поднять сама — и начинает с позы другого движения, если его назвали.
+if (/Ты — аниматор персонажа|Вот твоё движение глазами/.test(prompt)) {
+  out({ type: 'system', subtype: 'init', session_id: sid, model: 'fake-claude' });
+  await pause(/подумай подольше/.test(prompt) ? 20000 : 1200);
+  let result = 'Проверил: всё на месте.';
+  if (/Ты — аниматор/.test(prompt)) {
+    const ask = prompt.slice(prompt.lastIndexOf('Просьба человека:'));
+    const m = /начни с «([^»]+)» кадр (\d+)/.exec(ask);
+    const down = { Hips: { r: [0, 0, 0], p: [0, -0.05, 0] }, LeftUpperArm: { r: [0, 0, -30] }, RightUpperArm: { r: [0, 0, 30] } };
+    const keys = [m ? { f: 0, e: 'smooth', from: { motion: m[1], frame: Number(m[2]) } } : { f: 0, bones: { Hips: { r: [0, 0, 0], p: [0, 0, 0] } } }, { f: 10, e: 'smooth', bones: down }, { f: 20, e: 'smooth', bones: down }];
+    result = 'Сделал приседание.\n```json\n' + JSON.stringify({ frames: 20, fps: 30, loop: false, keys }) + '\n```';
+  }
+  out({ type: 'result', subtype: 'success', is_error: false, result, total_cost_usd: 0 });
+  process.exit(0);
+}
+
 // Папка модели — из первого промпта; на следующих ходах — из памяти сессии.
 const memo = path.join(ws, 'runs', 'fake-claude.json');
 const mem = fs.existsSync(memo) ? JSON.parse(fs.readFileSync(memo, 'utf8')) : {};

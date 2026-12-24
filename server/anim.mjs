@@ -15,7 +15,7 @@ import { library } from './library.mjs';
 import { load, exists } from './settings.mjs';
 import { UserError } from './errors.mjs';
 import { runAnimAgent } from './agent.mjs';
-import { bakeGlb, poseChecks } from './anim-pose.mjs';
+import { bakeGlb, poseChecks, sample, skinMesh, soles, soleLow, stretch, tidySkin } from './anim-pose.mjs';
 import os from 'node:os';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -41,7 +41,14 @@ function model(name) {
   if (!m) throw new UserError('noModel');
   return m;
 }
-const mainFile = (m) => (m.files.find((f) => /\.glb$/i.test(f.path) && !f.path.includes('/gen_')) || m.files[0]).path;
+// Какой файл модели — главный. Свой GLB; у модели генератора — GLB в метрах,
+// что студия сделала из сырого (gen_*/<модель>.glb); сырой файл генератора
+// ростом ровно 1 м — только если больше ничего нет: по алфавиту он первый,
+// и до 0.10 анимация выгружалась ростом 1 м вместо 1,8.
+const mainFile = (m) => {
+  const glb = m.files.filter((f) => /\.glb$/i.test(f.path));
+  return (glb.find((f) => !f.path.includes('/gen_')) || glb.find((f) => path.basename(f.path) === `${m.name}.glb`) || glb[0] || m.files[0]).path;
+};
 
 function fileInfo(abs) {
   try { return { path: rel(abs), t: Math.round(fs.statSync(abs).mtimeMs) }; } catch { return null; }
@@ -114,7 +121,7 @@ export function state(name) {
     source: mainFile(m),
     base: fileInfo(path.join(d, 'base.glb')),
     turn: readJson(path.join(d, 'base.json'), {}).turn ?? null,
-    baseV: readJson(path.join(d, 'base.json'), {}).v || 1,     // 2 — лево и право найдены по симметрии
+    baseV: readJson(path.join(d, 'base.json'), {}).v || 1,     // 2 — лево и право по симметрии, 3 — в метрах модели
     rig: readJson(path.join(d, 'rig.json')),
     skin: fileInfo(path.join(d, 'skin.glb')),
     report: readJson(path.join(d, 'skin.json')),
@@ -156,6 +163,11 @@ export function prepare(name, turn = 'auto') {
   const d = dirOf(name);
   fs.mkdirSync(d, { recursive: true });
   return job(name, 'prepare', async () => {
+    const old = readJson(path.join(d, 'base.json'), null);
+    if (old && (old.v || 1) < 3 && fs.existsSync(path.join(d, 'base.glb'))) {
+      await toMeters(name, m, old);
+      if ((old.v || 1) === 2 && turn === 'auto') return state(name);   // поворот уже верный — не трогаем
+    }
     const was = readJson(path.join(d, 'base.json'), null)?.turn ?? null;
     await runPy('anim_base.py', [path.join(ws(), mainFile(m)), path.join(d, 'base.glb'), String(turn), path.join(d, 'base.json')], 120000);
     const now = readJson(path.join(d, 'base.json'), {}).turn ?? 0;
@@ -172,20 +184,86 @@ export function prepare(name, turn = 'auto') {
   });
 }
 
+// Основа до 0.10 могла быть собрана из сырого файла генератора — ростом 1 м,
+// с полом посередине. Сверяем её с главным файлом модели: та же — только
+// отметка версии; другой масштаб — основа заново, а скелет, движения и привязка
+// переводятся в метры модели. Прежние файлы — в anim/<модель>/before_meters/.
+async function toMeters(name, m, old) {
+  const d = dirOf(name);
+  const at = (f) => path.join(d, f);
+  const mark = (turn) => writeJson(at('base.json'), { ...old, turn, v: Math.max(3, old.v || 1) });
+  const tmpBase = at('base.tmp.glb');
+  const tmpJson = at('base.tmp.json');
+  const clean = () => { for (const f of [tmpBase, tmpJson, at('skin.tmp.glb'), at('skin.tmp.json'), at('rig.tmp.json')]) fs.rmSync(f, { force: true }); };
+  try {
+    await runPy('anim_base.py', [path.join(ws(), mainFile(m)), tmpBase, 'auto', tmpJson, at('base.glb')], 120000);
+    const r = readJson(tmpJson, {});
+    const k = r.scale;
+    const same = Math.abs(k - 1) < 0.003 && Math.hypot(...r.shift) < 0.005 * k;
+    // Форма другая (модель под этим именем переделали) — это не вопрос метров.
+    if (!(r.match < 0.01) || same) { mark(old.turn ?? 0); return; }
+
+    const rig = readJson(at('rig.json'));
+    const move = (p) => p.map((v, i) => +(v * k + r.shift[i]).toFixed(6));
+    let skin = false;
+    if (rig) {
+      for (const set of [rig.joints, rig.markers]) for (const id of Object.keys(set || {})) set[id] = move(set[id]);
+      if (Number.isFinite(rig.cx)) rig.cx = rig.cx * k + r.shift[0];
+      writeJson(at('rig.tmp.json'), rig);
+      if (fs.existsSync(at('skin.glb'))) {
+        try { await bindTo(d, tmpBase, at('rig.tmp.json'), at('skin.tmp.glb'), at('skin.tmp.json')); skin = true; } catch { /* привяжут заново кнопкой */ }
+      }
+    }
+    // Сдвиг корневых костей в ключах — в метрах от их родителя (у «Armature» поворота нет).
+    const roots = new Set((rig?.bones || []).filter((b) => !b.parent).map((b) => b.name));
+    const clips = clipFiles(name).map((f) => [f, readJson(f)]).filter(([, c]) => c?.keys);
+    for (const [, c] of clips) {
+      for (const keys of [c.keys, c.undo?.keys]) {
+        for (const [b, list] of Object.entries(keys || {})) {
+          for (const key of list) if (key.p) key.p = roots.has(b) ? move(key.p) : key.p.map((v) => +(v * k).toFixed(6));
+        }
+      }
+    }
+    // Всё посчитано — теперь копия прежнего и замена.
+    const keep = at('before_meters');
+    if (!fs.existsSync(keep)) {
+      fs.mkdirSync(keep, { recursive: true });
+      for (const f of ['base.glb', 'base.json', 'rig.json', 'skin.glb', 'skin.json', 'clips']) if (fs.existsSync(at(f))) fs.cpSync(at(f), path.join(keep, f), { recursive: true });
+    }
+    fs.renameSync(tmpBase, at('base.glb'));
+    if (rig) fs.renameSync(at('rig.tmp.json'), at('rig.json'));
+    for (const [f, c] of clips) writeJson(f, c);
+    if (skin) { fs.renameSync(at('skin.tmp.glb'), at('skin.glb')); fs.renameSync(at('skin.tmp.json'), at('skin.json')); } else for (const f of ['skin.glb', 'skin.json']) fs.rmSync(at(f), { force: true });
+    writeJson(at('base.json'), { turn: r.turn, v: Math.max(3, r.v || 3), scaled: +k.toFixed(4) });
+  } finally { clean(); }
+}
+
+function clipFiles(name) {
+  const d = path.join(dirOf(name), 'clips');
+  try { return fs.readdirSync(d).filter((f) => f.endsWith('.json')).map((f) => path.join(d, f)); } catch { return []; }
+}
+
+// Привязка Blender'ом: base + rig → skin (сперва во временный файл).
+async function bindTo(d, base, rig, skin, report) {
+  await runPy('anim_rig.py', [base, rig, skin, report]);
+  tidySkin(skin);
+}
+
 // Модель перекрасили (проект 3DPainter открыт снова): основа — заново с тем же
 // поворотом, привязка — заново к тому же скелету; движения не трогаются.
 // Анимации у модели ещё не было — делать нечего. Возвращает, пересобрано ли.
 export async function repaint(name) {
   const m = model(name);
   const d = dirOf(name);
-  const was = readJson(path.join(d, 'base.json'), null);
+  let was = readJson(path.join(d, 'base.json'), null);
   if (!was || !fs.existsSync(path.join(d, 'base.glb'))) return false;
+  if ((was.v || 1) < 3) { await job(name, 'prepare', () => toMeters(name, m, was)); was = readJson(path.join(d, 'base.json'), was); }
   const bound = fs.existsSync(path.join(d, 'skin.glb')) && fs.existsSync(path.join(d, 'rig.json'));
   await job(name, 'prepare', async () => {
     await runPy('anim_base.py', [path.join(ws(), mainFile(m)), path.join(d, 'base.glb'), String(was.turn ?? 0), path.join(d, 'base.json')], 120000);
     if (!bound) return;
     const tmp = path.join(d, 'skin.tmp.glb');
-    await runPy('anim_rig.py', [path.join(d, 'base.glb'), path.join(d, 'rig.json'), tmp, path.join(d, 'skin.json')]);
+    await bindTo(d, path.join(d, 'base.glb'), path.join(d, 'rig.json'), tmp, path.join(d, 'skin.json'));
     fs.renameSync(tmp, path.join(d, 'skin.glb'));
   });
   return true;
@@ -249,7 +327,7 @@ export function bind(name) {
   if (!fs.existsSync(path.join(d, 'base.glb')) || !fs.existsSync(path.join(d, 'rig.json'))) throw new UserError('animBadRig');
   return job(name, 'bind', async () => {
     const tmp = path.join(d, 'skin.tmp.glb');
-    await runPy('anim_rig.py', [path.join(d, 'base.glb'), path.join(d, 'rig.json'), tmp, path.join(d, 'skin.json')]);
+    await bindTo(d, path.join(d, 'base.glb'), path.join(d, 'rig.json'), tmp, path.join(d, 'skin.json'));
     fs.renameSync(tmp, path.join(d, 'skin.glb'));
     return state(name);
   });
@@ -363,6 +441,38 @@ function renameManyInGlb(file, map) {
   fs.renameSync(file + '.tmp', file);
 }
 
+// ── проверка сетки: не тянется ли она в движениях ───────────────────────────
+// После привязки и после каждого движения: какие рёбра и в каком кадре
+// вытянулись (anim-pose.mjs, stretch) и уходит ли подошва под пол. Считается
+// на лету по нынешним файлам, на диск не пишется.
+const checked = new Map();       // файл движения → { sig, r }
+export async function check(name) {
+  model(name);
+  const d = dirOf(name);
+  const skin = path.join(d, 'skin.glb');
+  if (!fs.existsSync(skin)) return { clips: [] };
+  const sig0 = fs.statSync(skin).mtimeMs;
+  let mesh = null;
+  const out = [];
+  for (const f of clipFiles(name)) {
+    const c = readJson(f);
+    if (!c?.keys || !Object.keys(c.keys).length) continue;
+    const sig = `${sig0}|${fs.statSync(f).mtimeMs}`;
+    let hit = checked.get(f);
+    if (hit?.sig !== sig) {
+      mesh ||= skinMesh(skin);
+      if (!mesh) break;
+      const lows = soleLow(mesh, c);
+      const low = lows && Math.min(...lows);
+      hit = { sig, r: { stretch: stretch(mesh, c), sole: lows ? { low: +low.toFixed(4), frame: lows.indexOf(low) } : null } };
+      checked.set(f, hit);
+      await new Promise((r) => setImmediate(r));       // не держим сервер: движений может быть много
+    }
+    out.push({ id: c.id, name: c.name, ...hit.r });
+  }
+  return { clips: out };
+}
+
 // ── движение по словам: агент ставит ключи ──────────────────────────────────
 // Страница присылает скелет «по-человечески» (кости, где начинаются и
 // кончаются, пол), покой каждой кости (кватернионы — чтобы перевести ответ в
@@ -404,6 +514,15 @@ const guide = () => { try { return fs.readFileSync(path.join(HERE, 'anim-guide.m
 
 // Числа позы покоя, которые агенту иначе пришлось бы угадывать: насколько
 // разведены руки, есть ли кости пальцев.
+function soleRest(mesh, ctx) {
+  const list = mesh ? soles(mesh) : [];
+  const ankle = ctx.bones.find((x) => x.name === 'LeftFoot');
+  if (!list.length || !ankle) return null;
+  const y = Math.min(...list.map((i) => mesh.pos[i * 3 + 1]));
+  const flat = list.filter((i) => mesh.pos[i * 3 + 1] < y + 0.03 * mesh.span).map((i) => mesh.pos[i * 3 + 2]);
+  return { y, under: ankle.head[1] - y, length: Math.max(...flat) - Math.min(...flat) };
+}
+
 function restNotes(ctx) {
   const b = (n) => ctx.bones.find((x) => x.name === n);
   const out = [];
@@ -413,12 +532,67 @@ function restNotes(ctx) {
     const down = Math.max(0, deg - 8);
     out.push(`В покое плечо отведено от тела на ${deg}° (A-поза). Опустить руки вдоль тела: LeftUpperArm rz ≈ −${down}°, RightUpperArm rz ≈ +${down}° (к этому добавляй мах вперёд-назад по rx).`);
   }
+  if (ctx.sole) out.push(`Подошва — это низ ботинка, а не кость: в покое она на y = ${ctx.sole.y.toFixed(3)} м, на ${(ctx.sole.under * 100).toFixed(1)} см ниже голеностопа; длина подошвы от пятки до носка ${ctx.sole.length.toFixed(2)} м. Наклон стопы опускает пятку или носок под пол — компенсируй подъёмом таза или сгибом колена. Ни одна точка подошвы не должна быть ниже пола.`);
   const fingers = ctx.bones.filter((x) => /Fingers|Thumb/.test(x.name)).map((x) => x.name);
   if (fingers.length) out.push(`Кости пальцев: ${fingers.join(', ')}. В покое ладони смотрят к телу: сжать кисть — левые Fingers/Thumb rz < 0, правые rz > 0.`);
   return out.join('\n');
 }
 
-function agentPrompt(ctx, clip, message, history) {
+// Ключ клипа → градусы для агента (обратно motionToKeys): D = pw · q · w⁻¹,
+// углы — X, затем Y, затем Z по осям модели.
+const DEG = 180 / Math.PI;
+function toDeg(q) {
+  const [x, y, z, w] = q;
+  const sy = Math.max(-1, Math.min(1, 2 * (w * y - x * z)));
+  return Math.abs(sy) > 0.99999
+    ? [Math.atan2(-2 * (y * z - w * x), 1 - 2 * (x * x + z * z)) * DEG, Math.asin(sy) * DEG, 0]
+    : [Math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)) * DEG, Math.asin(sy) * DEG, Math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)) * DEG];
+}
+// Поза движения в кадре f — в том же виде, что пишет агент. Кость без ключей — в покое.
+function poseDeg(c, ctx, f) {
+  const out = {};
+  for (const [b, rest] of Object.entries(ctx.rest)) {
+    const s = sample(c, b, f);
+    if (!s) continue;
+    const v = { r: toDeg(qmul(qmul(rest.pw, s.q), qinv(rest.w))).map((x) => +x.toFixed(1)) };
+    const root = ctx.bones.find((x) => x.name === b && !x.parent);
+    if (root && s.p) v.p = qrot(rest.pw, s.p.map((x, i) => x - rest.p0[i])).map((x) => +x.toFixed(3));
+    out[b] = v;
+  }
+  return out;
+}
+
+// Имя движения — без разницы в регистре, пробелах и подчёркиваниях.
+const plain = (x) => String(x || '').toLowerCase().replace(/ё/g, 'е').replace(/[\s_«»"'⟲-]+/g, ' ').trim();
+
+// Остальные движения того же пака: чтобы новое начиналось и кончалось ровно
+// их позами. Названные в просьбе — целиком (до четырёх), у прочих — первая и
+// последняя поза, пока пак небольшой.
+function siblings(name, clip) {
+  return clipFiles(name).map((f) => readJson(f))
+    .filter((c) => c?.keys && c.id !== clip.id && (c.pack || '') === (clip.pack || '') && Object.keys(c.keys).length)
+    .sort((a, b) => (a.created || 0) - (b.created || 0));
+}
+function packNotes(others, ctx, message) {
+  if (!others.length) return '';
+  const asked = plain(message);
+  const named = others.filter((c) => asked.includes(plain(c.name))).sort((a, b) => b.name.length - a.name.length).slice(0, 4);
+  const head = (c) => `«${c.name}» — кадры 0…${c.frames}, ${c.fps} к/с, ${c.loop ? 'по кругу' : 'не по кругу'}`;
+  const full = (c) => {
+    const at = [...new Set(Object.values(c.keys).flatMap((ks) => ks.map((k) => k.f)))].sort((a, b) => a - b).slice(0, 24);
+    return `${head(c)}. Ключи: ${JSON.stringify(at.map((f) => ({ f, bones: poseDeg(c, ctx, f) })))}`;
+  };
+  const brief = (c) => (others.length > 8 ? head(c)
+    : `${head(c)}. Кадр 0: ${JSON.stringify(poseDeg(c, ctx, 0))}${c.loop ? '' : `; кадр ${c.frames}: ${JSON.stringify(poseDeg(c, ctx, c.frames))}`}`);
+  return `
+Другие движения этого пака (в тех же градусах, что и твой ответ):
+${others.map((c) => '- ' + (named.includes(c) ? full(c) : brief(c))).join('\n')}
+
+Стык с другим движением. Просят начать с позы другого движения или закончить ею — не переписывай её числа и не рисуй похожую, а сошлись на неё: {"f": 0, "e": "smooth", "from": {"motion": "имя движения", "frame": 40}}. Программа подставит эту позу точно, все кости разом; "bones" в таком ключе не нужны. «Продолжает X» — это последний кадр X; если X по кругу — его кадр 0. В ответе назови, какие движения и кадры ты взял на стыках.
+`;
+}
+
+function agentPrompt(ctx, clip, message, history, others = []) {
   const f3 = (v) => v.map((x) => +Number(x).toFixed(3));
   const bones = ctx.bones.map((b) => `- ${b.name}${b.parent ? ` (родитель ${b.parent})` : ' (корень)'} — «${b.label}», от ${JSON.stringify(f3(b.head))} до ${JSON.stringify(f3(b.tail))}`).join('\n');
   const now = ctx.motion?.keys?.length ? JSON.stringify(ctx.motion) : 'ключей пока нет — поза покоя';
@@ -449,7 +623,7 @@ ${bones}
 ${restNotes(ctx)}
 
 ${guide()}
-
+${packNotes(others, ctx, message)}
 Нынешнее движение «${clip.name}» (${clip.frames} кадров, ${clip.fps} к/с, по кругу: ${clip.loop ? 'да' : 'нет'}):
 ${now}
 ${past ? `\nРаньше по этому движению просили:\n${past}\n` : ''}
@@ -459,7 +633,9 @@ ${past ? `\nРаньше по этому движению просили:\n${pas
 }
 
 // Ответ агента → чистое движение: только известные кости, числа, кадры в пределах.
-function parseMotion(reply, ctx, clip) {
+// "from" в ключе — поза другого движения пака: берём её саму, без пересчёта в
+// градусы. Нет такого движения — запоминаем в lost и скажем агенту.
+function parseMotion(reply, ctx, clip, others = []) {
   const m = [...String(reply || '').matchAll(/```(?:json)?\s*([\s\S]*?)```/g)].pop();
   let j;
   try { j = JSON.parse(m ? m[1] : reply); } catch { return null; }
@@ -469,38 +645,154 @@ function parseMotion(reply, ctx, clip) {
   const frames = Number.isInteger(j.frames) && j.frames >= 2 && j.frames <= 2000 ? j.frames : clip.frames;
   const num3 = (v) => Array.isArray(v) && v.length === 3 && v.every((x) => Number.isFinite(Number(x))) ? v.map(Number) : null;
   const keys = [];
+  const lost = [];
   for (const k of j.keys) {
     const f = Math.round(Number(k?.f));
-    if (!Number.isFinite(f) || f < 0 || f > frames || typeof k.bones !== 'object') continue;
+    if (!Number.isFinite(f) || f < 0 || f > frames) continue;
+    let from = null;
+    if (k.from && typeof k.from === 'object') {
+      const src = others.find((c) => plain(c.name) === plain(k.from.motion));
+      const at = Number(k.from.frame);
+      if (src && Number.isFinite(at)) from = { clip: src, frame: Math.max(0, Math.min(src.frames, at)) };
+      else lost.push(`«${k.from.motion}», кадр ${k.from.frame}`);
+    }
+    if (!from && (!k.bones || typeof k.bones !== 'object')) continue;
     const bones = {};
-    for (const [b, v] of Object.entries(k.bones)) {
+    for (const [b, v] of Object.entries(k.bones || {})) {
       if (!names.has(b)) continue;
       const r = num3(v?.r) || [0, 0, 0];
       const pp = roots.has(b) ? num3(v?.p) : null;
       bones[b] = pp ? { r, p: pp } : { r };
     }
-    if (Object.keys(bones).length) keys.push({ f, e: ['smooth', 'linear', 'step'].includes(k.e) ? k.e : 'smooth', bones });
+    if (from || Object.keys(bones).length) keys.push({ f, e: ['smooth', 'linear', 'step'].includes(k.e) ? k.e : 'smooth', bones, from });
   }
   if (!keys.length) return null;
-  return { frames, fps: [24, 30, 60].includes(j.fps) ? j.fps : clip.fps, loop: typeof j.loop === 'boolean' ? j.loop : clip.loop, keys };
+  return { frames, fps: [24, 30, 60].includes(j.fps) ? j.fps : clip.fps, loop: typeof j.loop === 'boolean' ? j.loop : clip.loop, keys, lost };
 }
 
 // Движение агента → ключи клипа: local = pw⁻¹ · D · w; сдвиг корня — в осях родителя.
 function motionToKeys(motion, ctx) {
   const keys = {};
+  const put = (b, key) => {
+    const list = (keys[b] ||= []);
+    const old = list.findIndex((x) => x.f === key.f);
+    if (old >= 0) list[old] = key; else list.push(key);
+  };
   for (const k of [...motion.keys].sort((a, b) => a.f - b.f)) {
+    // Поза другого движения — все кости: и те, что там стоят в покое.
+    if (k.from) {
+      for (const [b, rest] of Object.entries(ctx.rest)) {
+        const s = sample(k.from.clip, b, k.from.frame);
+        const key = { f: k.f, q: (s?.q || qmul(qinv(rest.pw), rest.w)).map((x) => +x.toFixed(6)), e: k.e };
+        if (!ctx.bones.find((x) => x.name === b)?.parent) key.p = (s?.p || rest.p0).map((x) => +x.toFixed(6));
+        put(b, key);
+      }
+    }
     for (const [b, v] of Object.entries(k.bones)) {
       const rest = ctx.rest[b];
       if (!rest) continue;
       const q = qmul(qmul(qinv(rest.pw), fromDeg(v.r)), rest.w).map((x) => +x.toFixed(6));
       const key = { f: k.f, q, e: k.e };
       if (v.p) key.p = rest.p0.map((x, i) => +(x + qrot(qinv(rest.pw), v.p)[i]).toFixed(6));
-      const list = (keys[b] ||= []);
-      const old = list.findIndex((x) => x.f === k.f);
-      if (old >= 0) list[old] = key; else list.push(key);
+      else if (k.from) { const was = keys[b]?.find((x) => x.f === k.f); if (was?.p) key.p = was.p; }
+      put(b, key);
     }
   }
   return keys;
+}
+
+// С чем стыкуется движение: первая и последняя поза — против первой и
+// последней каждого движения пака. Совпали (до градуса и 5 мм) — это стык, и
+// его подтверждает программа, а не слова агента. near — ближайшее из названных.
+function joins(clip, others, ctx) {
+  const diff = (f, c, g) => {
+    let deg = 0; let bone = null; let m = 0;
+    for (const [b, rest] of Object.entries(ctx.rest)) {
+      const q0 = qmul(qinv(rest.pw), rest.w);
+      const a = sample(clip, b, f); const o = sample(c, b, g);
+      const d = qmul(qinv(a?.q || q0), o?.q || q0);
+      const ang = 2 * Math.acos(Math.min(1, Math.abs(d[3]) / (Math.hypot(...d) || 1))) * DEG;
+      if (ang > deg) { deg = ang; bone = b; }
+      const pa = a?.p || rest.p0; const po = o?.p || rest.p0;
+      m = Math.max(m, Math.hypot(...pa.map((x, i) => x - po[i])));
+    }
+    return { deg, bone, m };
+  };
+  const found = [];
+  const all = [];
+  for (const f of [0, clip.frames]) {
+    for (const c of others) {
+      for (const g of c.loop ? [0] : [0, c.frames]) {
+        const x = { frame: f, motion: c.name, at: g, ...diff(f, c, g) };
+        all.push(x);
+        if (x.deg < 1 && x.m < 0.005) found.push({ frame: f, motion: c.name, at: g });
+      }
+    }
+  }
+  return { found, all };
+}
+
+// Подошва под полом — поднять таз ровно настолько; опорная стопа висит в
+// воздухе (несколько кадров подряд на одной небольшой высоте) — опустить.
+// Прыжок и шаг не трогаем: там высота меняется. Стыки с другими движениями не
+// трогаем: там поза чужая; если она сама под полом, к ней идём плавно.
+const FLOOR_EPS = 0.005;
+const HANG = { min: 5, step: 0.0015, top: 0.03 };          // кадров подряд, разница соседних, не выше (доля роста)
+const RAMP = 4;
+export function settleSoles(mesh, clip, ctx, floor, fixed = new Set()) {
+  const first = soleLow(mesh, clip);
+  const root = ctx.bones.find((b) => !b.parent)?.name;
+  const rest = ctx.rest[root];
+  if (!first || !rest) return 0;
+  const n = clip.frames;
+  const lows = first.map((v) => v - floor);
+  if (-Math.min(...lows) > 0.06 * mesh.span) return 0;      // глубже — это поза, а не недосмотр: пусть правит агент
+  const goal = -FLOOR_EPS / 2;
+  // Насколько ниже цели можно: у чужого кадра под полом — его глубина, дальше сходит на нет.
+  const slack = lows.map((_, f) => Math.max(0, ...[...fixed].map((x) => Math.max(0, goal - lows[x]) * Math.max(0, 1 - Math.abs(f - x) / RAMP))));
+  const move = lows.map((v, f) => (v < -FLOOR_EPS || (v < goal && lows.some((w, g) => Math.abs(g - f) <= 2 && w < -FLOOR_EPS)) ? Math.max(0, goal - slack[f] - v) : 0));
+  // Зависшая опора: ровный участок над полом.
+  const down = new Array(n + 1).fill(0);
+  for (let a = 0; a <= n;) {
+    let b = a;
+    const air = (f) => lows[f] > FLOOR_EPS && lows[f] < HANG.top * mesh.span;
+    while (b < n && air(b) && air(b + 1) && Math.abs(lows[b + 1] - lows[b]) < HANG.step) b++;
+    if (air(a) && b - a + 1 >= HANG.min) {
+      for (let f = 0; f <= n; f++) {
+        const far = f < a ? a - f : f > b ? f - b : 0;
+        const near = lows[Math.min(b, Math.max(a, f))];
+        down[f] = Math.max(down[f], Math.min(Math.max(0, lows[f]), near * Math.max(0, 1 - far / RAMP)));
+      }
+    }
+    a = b + 1;
+  }
+  const by = move.map((v, f) => (fixed.has(f) ? 0 : v || -down[f]));
+  if (!by.some((v) => Math.abs(v) > 1e-4)) return 0;
+  const q0 = qmul(qinv(rest.pw), rest.w);
+  const src = { ...clip, keys: { ...clip.keys, [root]: [...(clip.keys[root] || [])] } };
+  const own = src.keys[root];
+  const build = (at) => [...at].sort((x, y) => x - y).map((f) => {
+    const s = sample(src, root, f);
+    const shift = qrot(qinv(rest.pw), [0, by[f], 0]);
+    return { f, q: (s?.q || q0).map((x) => +x.toFixed(6)), p: (s?.p || rest.p0).map((x, j) => +(x + shift[j]).toFixed(6)), e: 'linear' };
+  });
+  // Ключи корня — свои и через два кадра, где таз сдвинут; потом добавляем,
+  // пока между ключами высота не встанет куда надо. Ключ и так снят с
+  // прежнего движения, поэтому плавность между своими ключами сохраняется.
+  const last = clip.loop && n > 0 ? n - 1 : n;
+  const at = new Set([0, last, ...own.map((k) => k.f)]);
+  const touched = by.map((v, f) => v || by[f - 1] || by[f + 1]);
+  for (let f = 0; f <= last; f++) if (touched[f] && f % 2 === 0) at.add(f);
+  // Вне сдвинутых участков своя кривая: её «плавно» теряется, если ключи редкие.
+  own.forEach((k, i) => { const b = own[i + 1]?.f ?? last; if (k.e !== 'linear') for (let f = k.f; f <= b; f += 2) at.add(f); });
+  for (let round = 0; round < 5; round++) {
+    clip.keys[root] = build(at);
+    const now = soleLow(mesh, clip);
+    let more = 0;
+    for (let f = 0; f <= last; f++) if (!at.has(f) && Math.abs(now[f] - floor - lows[f] - by[f]) > 0.0015) { at.add(f); more++; }
+    if (!more) break;
+  }
+  return by.reduce((m, v) => (Math.abs(v) > Math.abs(m) ? v : m), 0);
 }
 
 // Ход агента: движение → лист кадров с трёх сторон и замеры → агент смотрит
@@ -513,7 +805,7 @@ const sheetFrames = (c) => {
   return [...new Set(at.map((x) => Math.round(x)))];
 };
 
-async function runMotion({ name, d, clipId, clip, ctx, job, prompt, model }) {
+async function runMotion({ name, d, clipId, clip, ctx, job, prompt, model, others = [], message = '' }) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'modelist-anim-'));
   const file = path.join(d, 'clips', clipId + '.json');
   let session = null;
@@ -536,7 +828,7 @@ async function runMotion({ name, d, clipId, clip, ctx, job, prompt, model }) {
   const say = (reply) => String(reply || '').split('```')[0].trim().slice(0, 800);
   try {
     let r = await ask(prompt, 2);
-    let motion = r.ok ? parseMotion(r.reply, ctx, clip) : null;
+    let motion = r.ok ? parseMotion(r.reply, ctx, clip, others) : null;
     if (!motion) {
       job.state = 'error';
       job.error = r.ok ? { code: 'animAgentJson' } : { code: r.code || 'animAgentFail', params: r.params || { msg: String(r.error || '').slice(0, 300) } };
@@ -548,6 +840,11 @@ async function runMotion({ name, d, clipId, clip, ctx, job, prompt, model }) {
     // Проверка глазами: без привязанной модели или Blender'а — просто без неё.
     const skin = path.join(d, 'skin.glb');
     const rig = readJson(path.join(d, 'rig.json'));
+    const floor = Number(ctx.floor) || 0;
+    let mesh = null;
+    try { mesh = fs.existsSync(skin) ? skinMesh(skin) : null; } catch { /* без сетки — без её замеров */ }
+    const asked = plain(message);
+    const named = others.filter((c) => asked.includes(plain(c.name)));
     for (let round = 1; round <= REVIEWS && fs.existsSync(skin) && rig && !job.stopReq; round++) {
       job.phase = 'review';
       const frames = sheetFrames(cur);
@@ -555,25 +852,49 @@ async function runMotion({ name, d, clipId, clip, ctx, job, prompt, model }) {
       const png = path.join(cwd, `sheet_${round}.png`);
       try {
         bakeGlb(skin, cur, glb);
-        await runPy('anim_sheet.py', [glb, png, frames.join(',')], 180000);
+        await runPy('anim_sheet.py', [glb, png, frames.join(','), String(cur.fps)], 180000);
       } catch { break; }
       let checks = [];
-      try { checks = poseChecks(skin, cur, rig, Number(ctx.floor) || 0); } catch { /* замеры — подсказка, не обязаловка */ }
+      try { checks = poseChecks(skin, cur, rig, floor, mesh, new Set(joins(cur, others, ctx).found.map((x) => x.frame))); } catch { /* замеры — подсказка, не обязаловка */ }
+      checks.push(...joinNotes(joins(cur, others, ctx), named, motion.lost));
       r = await ask(reviewPrompt(png, frames, checks, cur), 4);
       if (!r.ok || job.stopReq) break;
-      const fix = /```/.test(r.reply || '') ? parseMotion(r.reply, ctx, cur) : null;
+      const fix = /```/.test(r.reply || '') ? parseMotion(r.reply, ctx, cur, others) : null;
       said.push(say(r.reply));
       if (!fix) break;                       // агент доволен — движение остаётся
+      motion = fix;
       cur = apply(fix);
     }
+    // Последнее слово — за замером: подошва не ниже пола, стыки — настоящие.
+    let lift = 0;
+    let join = [];
+    try {
+      join = joins(cur, others, ctx).found;
+      if (mesh) lift = settleSoles(mesh, cur, ctx, floor, new Set(join.map((x) => x.frame)));
+      if (lift) writeJson(file, cur);
+    } catch { /* движение остаётся как есть */ }
     job.cost = load().claude.mode === 'api' ? cost : undefined;   // по подписке — только оценка, не показываем
-    job.reply = said.filter(Boolean).join('\n\n').slice(0, 1600);
+    job.reply = said.filter(Boolean).join('\n\n').slice(0, 2600);
     job.state = 'done';
-    chatAdd(name, clipId, { role: 'agent', text: job.reply, cost: job.cost });
+    if (join.length) job.joins = join;
+    if (lift) job.lift = +(lift * 100).toFixed(1);
+    chatAdd(name, clipId, { role: 'agent', text: job.reply, cost: job.cost, joins: job.joins, lift: job.lift });
   } finally {
     job.phase = null;
     fs.rmSync(cwd, { recursive: true, force: true });
   }
+}
+
+// Стыки — словами для агента: что совпало и чего не хватает до названных движений.
+function joinNotes({ found, all }, named, lost = []) {
+  const out = found.map((x) => `Стык: кадр ${x.frame} точно совпадает с «${x.motion}», кадр ${x.at}.`);
+  for (const c of named) {
+    if (found.some((x) => x.motion === c.name)) continue;
+    const near = all.filter((x) => x.motion === c.name).sort((a, b) => a.deg - b.deg)[0];
+    if (near) out.push(`С движением «${c.name}» из просьбы стыка нет: ближе всего кадр ${near.frame} к его кадру ${near.at}, разница ${Math.round(near.deg)}° (${near.bone}). Нужен стык — поставь ключ с "from".`);
+  }
+  for (const x of lost) out.push(`"from" не сработал: нет движения ${x}.`);
+  return out;
 }
 
 function reviewPrompt(png, frames, checks, clip) {
@@ -593,7 +914,7 @@ export function agentStart(name, body = {}) {
   const d = dirOf(name);
   const clipId = String(body.clip || '');
   const clip = okId(clipId) ? readJson(path.join(d, 'clips', clipId + '.json')) : null;
-  const message = String(body.message || '').trim().slice(0, 2000);
+  const message = String(body.message || '').trim().slice(0, 8000);
   const ctx = body.context;
   if (!clip || !message || !ctx || !Array.isArray(ctx.bones) || typeof ctx.rest !== 'object') throw new UserError('animBadClip');
   if (agentBusy(name)) throw new UserError('animAgentBusy');
@@ -603,7 +924,10 @@ export function agentStart(name, body = {}) {
   const job = { id, name, clip: clipId, state: 'running', t0: Date.now() };
   jobs.set(id, job);
   const modelName = /^[\w.:-]{1,80}$/.test(body.model || '') ? body.model : 'opus';
-  runMotion({ name, d, clipId, clip, ctx, job, prompt: agentPrompt(ctx, clip, message, history), model: modelName })
+  const others = siblings(name, clip);
+  const skin = path.join(d, 'skin.glb');
+  try { if (fs.existsSync(skin)) ctx.sole = soleRest(skinMesh(skin), ctx); } catch { /* без замера подошвы */ }
+  runMotion({ name, d, clipId, clip, ctx, job, prompt: agentPrompt(ctx, clip, message, history, others), model: modelName, others, message })
     .catch((e) => { job.state = 'error'; job.error = { code: 'animAgentFail', params: { msg: String(e.message || e).slice(0, 300) } }; chatAdd(name, clipId, { role: 'error', code: job.error.code, params: job.error.params }); });
   return { job: id };
 }
@@ -611,12 +935,17 @@ export function agentStart(name, body = {}) {
 export function agentJob(name, id) {
   const j = jobs.get(id);
   if (!j || j.name !== name) throw new UserError('animBadClip');
-  return { id: j.id, clip: j.clip, state: j.state, phase: j.phase || null, reply: j.reply, error: j.error, cost: j.cost, t0: j.t0 };
+  return { id: j.id, clip: j.clip, state: j.state, phase: j.phase || null, reply: j.reply, error: j.error, cost: j.cost, joins: j.joins, lift: j.lift, t0: j.t0, age: Date.now() - j.t0 };
 }
 
 // Что сейчас делает агент по этой модели (страницу могли закрыть и открыть).
 export function agentRunning(name) {
   return [...jobs.values()].filter((j) => j.name === name && j.state === 'running').map((j) => agentJob(name, j.id));
+}
+
+// Агенты движений по всем моделям сразу — «один агент на приложение» для MCP.
+export function agentsRunning() {
+  return [...jobs.values()].filter((j) => j.state === 'running').map((j) => ({ model: j.name, clip: j.clip, job: j.id, seconds: Math.round((Date.now() - j.t0) / 1000), phase: j.phase || 'working' }));
 }
 
 export function agentStop(name, id) {

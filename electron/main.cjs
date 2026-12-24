@@ -85,6 +85,8 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      // Окно за другими или свёрнуто — часы агента и команды Claude идут как обычно.
+      backgroundThrottling: false,
       preload: path.join(__dirname, 'preload.cjs'),
     },
   });

@@ -554,6 +554,7 @@ async function deleteTask(tk) {
 // ставит его рядом с сырым); иначе первый попавшийся.
 function libMain(m) {
   return m.files.find((f) => /\.glb$/i.test(f.path) && !f.path.includes('/gen_'))
+    || m.files.find((f) => base(f.path) === `${m.name}.glb`)
     || m.files.find((f) => /\.glb$/i.test(f.path)) || m.files[0];
 }
 function libModel() { return S.library.find((m) => m.name === S.libSel) || null; }
@@ -1649,6 +1650,18 @@ async function openPaint(f) {
   paintBusy = null;
 }
 
+// Проект 3DPainter со скелетом и движениями — в out/<модель>/; дальше его
+// кладут куда нужно: человек — окном сохранения, Claude — в папку по пути.
+async function paintProject(m) {
+  if (animator.name === m.name) await animator.flushClip();
+  const st = await api(`/anim/${encodeURIComponent(m.name)}`);
+  if (!st.skin) { toast(t('paint.noSkin'), true); return null; }
+  toast(t('paint.saving'));
+  const bytes = new Uint8Array(await (await fetch(fileUrl(m.paint) + '?v=' + Date.now())).arrayBuffer());
+  const { glb } = await paintModelWithRig(bytes, fileUrl(st.skin.path) + '?v=' + st.skin.t, st.turn || 0, st.clips || [], st.rig);
+  return api(`/painter/model/${encodeURIComponent(m.name)}/save`, { method: 'POST', body: { glb: toBase64(glb) } });
+}
+
 // Сохранить в 3DPainter: модель проекта получает скелет и движения, слои и
 // лицо остаются как были. Без скелета сохранять нечего — проект и так тот же.
 async function saveToPainter() {
@@ -1656,13 +1669,8 @@ async function saveToPainter() {
   if (!m?.paint || paintBusy) return;
   paintBusy = 'save';
   try {
-    if (animator.name === m.name) await animator.flushClip();
-    const st = await api(`/anim/${encodeURIComponent(m.name)}`);
-    if (!st.skin) { toast(t('paint.noSkin'), true); return; }
-    toast(t('paint.saving'));
-    const bytes = new Uint8Array(await (await fetch(fileUrl(m.paint) + '?v=' + Date.now())).arrayBuffer());
-    const { glb } = await paintModelWithRig(bytes, fileUrl(st.skin.path) + '?v=' + st.skin.t, st.turn || 0, st.clips || [], st.rig);
-    const info = await api(`/painter/model/${encodeURIComponent(m.name)}/save`, { method: 'POST', body: { glb: toBase64(glb) } });
+    const info = await paintProject(m);
+    if (!info) return;
     if (host?.savePaint) {
       const where = await host.savePaint(info.project, info.saved || info.source || null);
       if (!where) { toast(t('paint.cancelled')); return; }
@@ -1773,6 +1781,7 @@ async function boot() {
 installMcp({
   S, H, viewer, blockers, openSettings, evText, toolText, freshDraft, libMain, setViewMode,
   selectTask, selectLibrary, refreshTask, refreshTasks, refreshLibrary, renderPanel,
+  animator, setLibTab, genMeta, genPrice, paintProject,
 });
 
 boot().catch((e) => toast('3DModelist: ' + errText(e), true));

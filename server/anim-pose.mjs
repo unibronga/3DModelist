@@ -60,6 +60,15 @@ function writeGlb(file, json, bin) {
   fs.writeFileSync(file, Buffer.concat([head, c1, text, c2, b]));
 }
 
+// Blender пишет костям масштаб 0.9999999 — округление, а не масштаб. Движку
+// он ни к чему: у узлов костей остаются только место и поворот.
+export function tidySkin(file) {
+  const { json, bin } = readGlb(file);
+  let n = 0;
+  for (const x of json.nodes || []) if (x.scale && x.scale.every((v) => Math.abs(v - 1) < 1e-3)) { delete x.scale; n++; }
+  if (n) writeGlb(file, json, Buffer.from(bin));
+}
+
 // ── поза в кадр — как sample() у страницы ───────────────────────────────────
 const ease = (e, k) => (e === 'step' ? 0 : e === 'linear' ? k : k * k * (3 - 2 * k));
 export function sample(clip, bone, f) {
@@ -110,6 +119,149 @@ export function worlds(sk, clip = null, f = 0) {
   };
   sk.json.nodes.forEach((_, i) => get(i));
   return W;
+}
+
+// ── сетка в позе: вершины привязанной модели в любой кадр ───────────────────
+const COMP = { 5120: [Int8Array, 1], 5121: [Uint8Array, 1], 5122: [Int16Array, 2], 5123: [Uint16Array, 2], 5125: [Uint32Array, 4], 5126: [Float32Array, 4] };
+const WIDTH = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 };
+function readAcc(json, bin, i) {
+  const a = json.accessors[i];
+  const v = json.bufferViews[a.bufferView];
+  const [T, size] = COMP[a.componentType];
+  const w = WIDTH[a.type];
+  const step = v.byteStride || size * w;
+  const out = new Float64Array(a.count * w);
+  const base = bin.byteOffset + (v.byteOffset || 0) + (a.byteOffset || 0);
+  const dv = new DataView(bin.buffer);
+  const get = { 5120: 'getInt8', 5121: 'getUint8', 5122: 'getInt16', 5123: 'getUint16', 5125: 'getUint32', 5126: 'getFloat32' }[a.componentType];
+  for (let k = 0; k < a.count; k++) for (let c = 0; c < w; c++) out[k * w + c] = dv[get](base + k * step + c * size, true);
+  if (a.normalized && T !== Float32Array) { const m = 2 ** (8 * size - (T.name.startsWith('U') ? 0 : 1)) - 1; for (let k = 0; k < out.length; k++) out[k] = Math.max(-1, out[k] / m); }
+  return out;
+}
+
+/**
+ * Сетка привязанной модели: вершины всех деталей подряд, кости и веса,
+ * рёбра и номера «одинаковых» точек (сетка разрезана по швам — точки на шве
+ * лежат в одном месте, но это разные вершины).
+ */
+export function skinMesh(skinFile) {
+  const sk = skeleton(skinFile);
+  const { json, bin } = sk;
+  const skin = json.skins?.[0];
+  if (!skin) return null;
+  const ibm = readAcc(json, bin, skin.inverseBindMatrices);
+  const pos = [], jnt = [], wgt = [], tris = [];
+  for (const n of json.nodes) {
+    if (n.mesh == null || n.skin == null) continue;
+    for (const p of json.meshes[n.mesh].primitives) {
+      if (p.attributes.JOINTS_0 == null) continue;
+      const base = pos.length / 3;
+      for (const v of readAcc(json, bin, p.attributes.POSITION)) pos.push(v);
+      for (const v of readAcc(json, bin, p.attributes.JOINTS_0)) jnt.push(v);
+      for (const v of readAcc(json, bin, p.attributes.WEIGHTS_0)) wgt.push(v);
+      const idx = p.indices != null ? readAcc(json, bin, p.indices) : Array.from({ length: json.accessors[p.attributes.POSITION].count }, (_, k) => k);
+      for (const i of idx) tris.push(base + i);
+    }
+  }
+  const count = pos.length / 3;
+  let lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < count; i++) for (let c = 0; c < 3; c++) { lo[c] = Math.min(lo[c], pos[i * 3 + c]); hi[c] = Math.max(hi[c], pos[i * 3 + c]); }
+  const span = Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) || 1;
+  const seen = new Map();
+  const weld = new Int32Array(count);
+  for (let i = 0; i < count; i++) {
+    const k = [0, 1, 2].map((c) => Math.round((pos[i * 3 + c] / span) * 20000)).join(',');
+    if (!seen.has(k)) seen.set(k, i);
+    weld[i] = seen.get(k);
+  }
+  const edges = new Map();
+  for (let t = 0; t < tris.length; t += 3) {
+    for (const [a, b] of [[0, 1], [1, 2], [2, 0]]) {
+      const i = tris[t + a], j = tris[t + b];
+      const wa = Math.min(weld[i], weld[j]), wb = Math.max(weld[i], weld[j]);
+      if (wa !== wb && !edges.has(wa * count + wb)) edges.set(wa * count + wb, [wa, wb]);
+    }
+  }
+  const used = [];                                    // точки без повторов на швах
+  for (let i = 0; i < count; i++) if (weld[i] === i) used.push(i);
+  return { sk, used, joints: skin.joints, names: skin.joints.map((j) => json.nodes[j].name), ibm, pos, jnt, wgt, tris, weld, edges: [...edges.values()], count, lo, hi, span };
+}
+
+/**
+ * Что тянется в движении: рёбра сетки, которые в каком-то кадре стали длиннее,
+ * чем в покое, — и заметно (больше STRETCH.add роста), и во много раз
+ * (STRETCH.times). Так видно «шипы»: вершину держит чужая кость. Складка на
+ * локте или подмышке под этот порог не попадает.
+ */
+export const STRETCH = { add: 0.05, times: 2.5 };
+export function stretch(m, clip) {
+  const n = m.edges.length;
+  const rest = deform(m);
+  const len = (P, [i, j]) => Math.hypot(P[i * 3] - P[j * 3], P[i * 3 + 1] - P[j * 3 + 1], P[i * 3 + 2] - P[j * 3 + 2]);
+  const L0 = m.edges.map((e) => len(rest, e));
+  const bad = new Uint8Array(n);
+  let top = null;
+  for (let f = 0; f <= clip.frames; f++) {
+    const P = deform(m, clip, f);
+    for (let k = 0; k < n; k++) {
+      const L = len(P, m.edges[k]);
+      const add = L - L0[k];
+      if (add < STRETCH.add * m.span || L < STRETCH.times * L0[k]) continue;
+      bad[k] = 1;
+      if (!top || add > top.add) top = { add, times: L / Math.max(L0[k], 1e-9), frame: f, edge: k };
+    }
+  }
+  if (!top) return { edges: 0 };
+  const [i, j] = m.edges[top.edge];
+  const main = (v) => { let b = 0; for (let k = 1; k < 4; k++) if (m.wgt[v * 4 + k] > m.wgt[v * 4 + b]) b = k; return m.names[m.jnt[v * 4 + b]]; };
+  return {
+    edges: bad.reduce((a, b) => a + b, 0), times: +top.times.toFixed(1), cm: +(top.add * 100).toFixed(1), frame: top.frame,
+    bones: [...new Set([main(i), main(j)])], at: [0, 1, 2].map((c) => +rest[i * 3 + c].toFixed(3)),
+  };
+}
+
+// Подошвы: точки, которые держат стопа и носок. Самая низкая — в каждом кадре.
+export function soles(m) {
+  const list = [];
+  for (let i = 0; i < m.count; i++) {
+    if (m.weld[i] !== i) continue;
+    let s = 0;
+    for (let k = 0; k < 4; k++) if (/^(Left|Right)(Foot|Toes)$/.test(m.names[m.jnt[i * 4 + k]])) s += m.wgt[i * 4 + k];
+    if (s > 0.1) list.push(i);           // пятку часто делят стопа и голень
+  }
+  return list;
+}
+export function soleLow(m, clip) {
+  const list = soles(m);
+  if (!list.length) return null;
+  const out = [];
+  for (let f = 0; f <= clip.frames; f++) {
+    const P = deform(m, clip, f, list);
+    let low = Infinity;
+    for (const i of list) low = Math.min(low, P[i * 3 + 1]);
+    out.push(low);
+  }
+  return out;
+}
+
+// Вершины в кадр f (без движения — поза покоя): Float64Array x,y,z подряд.
+// only — номера нужных точек (остальные останутся нулями).
+export function deform(m, clip = null, f = 0, only = m.used) {
+  const W = worlds(m.sk, clip, f);
+  const M = m.joints.map((j, k) => mmul(W.get(j), Array.from(m.ibm.subarray(k * 16, k * 16 + 16))));
+  const out = new Float64Array(m.count * 3);
+  for (const i of only) {
+    const x = m.pos[i * 3], y = m.pos[i * 3 + 1], z = m.pos[i * 3 + 2];
+    for (let k = 0; k < 4; k++) {
+      const w = m.wgt[i * 4 + k];
+      if (!w) continue;
+      const q = M[m.jnt[i * 4 + k]];
+      out[i * 3] += w * (q[0] * x + q[4] * y + q[8] * z + q[12]);
+      out[i * 3 + 1] += w * (q[1] * x + q[5] * y + q[9] * z + q[13]);
+      out[i * 3 + 2] += w * (q[2] * x + q[6] * y + q[10] * z + q[14]);
+    }
+  }
+  return out;
 }
 
 /**
@@ -164,7 +316,7 @@ export function bakeGlb(skinFile, clip, out) {
  * rig — скелет студии (концы костей), floor — высота пола.
  * Возвращает строки для агента (пусто — замечаний нет).
  */
-export function poseChecks(skinFile, clip, rig, floor = 0) {
+export function poseChecks(skinFile, clip, rig, floor = 0, mesh = null, fixed = new Set()) {
   const sk = skeleton(skinFile);
   const rest = worlds(sk);
   const bone = new Map(rig.bones.map((b) => [b.name, b]));
@@ -190,19 +342,32 @@ export function poseChecks(skinFile, clip, rig, floor = 0) {
   if (!human) return lines;
   const restAbd = abduction(rest, 'Left');
   const hipW = Math.abs((at(rest, 'LeftUpperLeg')?.[0] ?? 0) - (at(rest, 'RightUpperLeg')?.[0] ?? 0));
-  let abd = { Left: [999, -999], Right: [999, -999] }, spread = 0, low = Infinity, lowAt = 0;
+  let abd = { Left: [999, -999], Right: [999, -999] }, spread = 0;
   for (let f = 0; f <= clip.frames; f++) {
     const W = worlds(sk, clip, f);
     for (const s of ['Left', 'Right']) { const a = abduction(W, s); if (a != null) abd[s] = [Math.min(abd[s][0], a), Math.max(abd[s][1], a)]; }
     const fl = tailAt(W, 'LeftFoot') || at(W, 'LeftFoot'), fr = tailAt(W, 'RightFoot') || at(W, 'RightFoot');
     if (fl && fr) spread = Math.max(spread, Math.abs(fl[0] - fr[0]));
-    for (const n of ['LeftFoot', 'RightFoot', 'LeftToes', 'RightToes']) {
-      const p = tailAt(W, n);
-      if (p && p[1] < low) { low = p[1]; lowAt = f; }
-    }
   }
   lines.push(`Руки: в покое (A-поза) плечо отведено от тела на ${restAbd}°. В движении: левое ${abd.Left[0]}…${abd.Left[1]}°, правое ${abd.Right[0]}…${abd.Right[1]}° (0° — рука вдоль тела).`);
   if (Number.isFinite(spread) && hipW > 0) lines.push(`Стопы: наибольший разнос по ширине ${spread.toFixed(2)} м при ширине таза ${hipW.toFixed(2)} м.`);
-  if (Number.isFinite(low)) lines.push(`Пол на высоте ${floor.toFixed(3)} м; ниже всего носок опускается до ${low.toFixed(3)} м (кадр ${lowAt})${low < floor - 0.01 ? ' — уходит под пол' : ''}.`);
+  // Пол — по самой сетке: кость стопы идёт внутри ботинка, подошва ниже неё.
+  const lows = mesh ? soleLow(mesh, clip) : null;
+  if (lows) {
+    // Кадр стыка — чужая поза: его высоту называем отдельно и поднимать не просим.
+    const mine = lows.map((v, f) => ({ v: v - floor, f })).filter((x) => !fixed.has(x.f));
+    const low = mine.reduce((a, b) => (b.v < a.v ? b : a), mine[0] || { v: 0, f: 0 });
+    const cm = (v) => (v * 100).toFixed(1);
+    const spans = [];
+    for (const x of mine) if (x.v < -0.005) { if (spans.at(-1)?.[1] === x.f - 1) spans.at(-1)[1] = x.f; else spans.push([x.f, x.f]); }
+    lines.push(`Пол на высоте ${floor.toFixed(3)} м. Самая низкая точка подошвы — ${cm(low.v)} см от пола (кадр ${low.f}).`
+      + (spans.length ? ` Подошва ПОД ПОЛОМ в кадрах ${spans.slice(0, 8).map(([a, b]) => (a === b ? a : `${a}–${b}`)).join(', ')}: подними таз или согни ногу только там.` : ' Под пол не уходит.'));
+    for (const f of [...fixed].sort((a, b) => a - b)) if (lows[f] - floor < -0.005) lines.push(`Кадр ${f} — точная поза другого движения, в нём подошва на ${cm(floor - lows[f])} см ниже пола. Это не твоя ошибка: остальные кадры из-за него не поднимай.`);
+    const step = Math.max(1, Math.round(clip.frames / 8));
+    lines.push(`Высота нижней точки подошвы по кадрам, см: ${lows.map((v, f) => (f % step === 0 || f === clip.frames ? `${f}: ${cm(v - floor)}` : null)).filter(Boolean).join('; ')}. Опорная стопа должна стоять на 0, а не висеть.`);
+    if (low.v > 0.02) lines.push(`Подошвы ни в одном кадре не касаются пола: ближе всего ${cm(low.v)} см.`);
+  }
+  const st = mesh ? stretch(mesh, clip) : null;
+  if (st?.edges) lines.push(`Сетка рвётся: у ${st.bones.join(' / ')} рёбра вытянулись в ${st.times} раза (кадр ${st.frame}) — уменьши там поворот.`);
   return lines;
 }

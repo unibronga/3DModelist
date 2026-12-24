@@ -344,11 +344,13 @@ async function api(req, res, url) {
   }
 
   // Анимация готовой модели: основа, скелет, привязка (server/anim.mjs).
+  if (parts[1] === 'anim-agents' && m === 'GET') return send(res, 200, anim.agentsRunning());
   if (parts[1] === 'anim' && parts[2]) {
     const name = decodeURIComponent(parts[2]);
     if (!parts[3] && m === 'GET') return send(res, 200, anim.state(name));
     if (parts[3] === 'prepare' && m === 'POST') return send(res, 200, await anim.prepare(name, (await readBody(req)).turn ?? 'auto'));
     if (parts[3] === 'rig' && m === 'PUT') return send(res, 200, anim.saveRig(name, await readBody(req)));
+    if (parts[3] === 'check' && m === 'GET') return send(res, 200, await anim.check(name));
     if (parts[3] === 'bind' && m === 'POST') return send(res, 200, await anim.bind(name));
     if (parts[3] === 'reset' && m === 'POST') return send(res, 200, anim.resetRig(name));
     if (parts[3] === 'clips' && parts[4] && m === 'PUT') return send(res, 200, anim.saveClip(name, parts[4], await readBody(req)));

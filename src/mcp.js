@@ -11,6 +11,7 @@
 
 import { $, api, toast, fileUrl, base, errText } from './ui.js';
 import { t } from './i18n.js';
+import { exportName } from './anim-clip.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const FAMILIES = ['fable', 'opus', 'sonnet', 'haiku'];
@@ -21,7 +22,12 @@ const ACT = {
   open_task: 'open', open_model: 'open', new_task: 'form', fill_task_form: 'form', add_references: 'refs',
   start_task: 'start', send_message: 'message', approve_spec: 'message', stop_task: 'stop', wait_for_task: 'wait',
   screenshot_window: 'shot', screenshot_viewport: 'shot', export_model: 'export', mark_done: 'done', delete_task: 'delete',
+  open_animation: 'anim', list_motions: 'anim', get_motion_messages: 'anim', bend_check: 'anim', screenshot_motion: 'shot', motion_sheet: 'shot',
+  build_skeleton: 'rig', bind_skeleton: 'bind', create_motion: 'motion', delete_motion: 'motion',
+  ask_animator: 'ask', wait_for_animator: 'askWait', stop_animator: 'stop', export_animation: 'export', save_to_painter: 'paint',
 };
+const POINTS = ['chin', 'wrist', 'elbow', 'knee', 'groin'];
+const SIDES = ['front', 'q34', 'right', 'back', 'left', 'top'];
 
 export function installMcp(c) {
   const { S, H } = c;
@@ -61,14 +67,23 @@ export function installMcp(c) {
     btn.click();
   }
   // Печать в поле: видно, как появляется текст; обработчики поля срабатывают как от клавиатуры.
-  async function typeInto(field, text) {
+  // Поле — элемент или селектор: форма может перерисоваться посреди набора
+  // (разобрался лист референса), и дописывать надо уже в новое поле.
+  async function typeInto(target, text) {
+    let field = typeof target === 'string' ? $(target) : target;
     flash(field);
     field.focus();
     const steps = Math.min(text.length, 24);
     for (let i = 1; i <= steps; i++) {
+      if (typeof target === 'string' && !field.isConnected) field = $(target) || field;
       field.value = text.slice(0, Math.round((text.length * i) / steps));
       field.dispatchEvent(new Event('input', { bubbles: true }));
       await sleep(18);
+    }
+    if (typeof target === 'string' && !field.isConnected && $(target)) {
+      field = $(target);
+      field.value = text;
+      field.dispatchEvent(new Event('input', { bubbles: true }));
     }
     if (!steps) { field.value = ''; field.dispatchEvent(new Event('input', { bubbles: true })); }
     field.blur();
@@ -134,7 +149,17 @@ export function installMcp(c) {
   }
   function formSummary() {
     const d = S.draft;
+    const g = d.route === 'generator' ? c.genMeta(d.gen.model) : null;
     return {
+      route: d.route,
+      ...(g ? {
+        generator: {
+          id: g.id, name: g.label, with_texture: !!d.gen.texture, detail: g.detail ? d.gen.detail ?? g.detail.def : null,
+          detail_unit: g.detail?.unit || null, height_m: d.gen.height ?? S.meta.height.def, price_usd: c.genPrice(d),
+        },
+        ready: startProblems().length === 0,
+        paid_button: 'Only the owner presses the paid button in the window. Tell the owner the form is ready and the price.',
+      } : {}),
       name: d.name, brief: d.brief, references: [...d.uploads.map((u) => u.name), ...d.refPaths],
       modeler: d.agent.model, effort: d.agent.effort, critic: d.agent.critic, skip_spec_approval: d.agent.autoSpec === true,
       problems: startProblems(),
@@ -148,9 +173,103 @@ export function installMcp(c) {
     if (!(d.uploads.length + d.refPaths.length)) out.push('no reference image');
     const busy = S.tasks.find((x) => x.agent_state === 'running');
     if (busy) out.push(`another agent is running: ${busy.name} (${busy.id})`);
+    if (animBusy) out.push(`the motion agent is running: ${animBusy.model}`);
     return out;
   }
   const busyTask = () => S.tasks.find((x) => x.agent_state === 'running') || null;
+  // Агент движений — тоже агент: на приложение он один. Последний ответ
+  // сервера держим здесь: startProblems — без ожидания.
+  let animBusy = null;
+  const refreshAnimBusy = async () => { animBusy = (await api('/anim-agents').catch(() => []))[0] || null; return animBusy; };
+  async function mustBeFree() {
+    await c.refreshTasks();
+    const b = busyTask();
+    if (b) throw new Error(`Another agent is running: ${b.name} (${b.id}). Wait for it first.`);
+    if (await refreshAnimBusy()) throw new Error(`The motion agent is running for ${animBusy.model}. Wait (wait_for_animator) or stop it (stop_animator) first.`);
+  }
+
+  // ── «Анимации» готовой модели ──
+  const A = c.animator;
+  function animSummary() {
+    if (!A.name) return null;
+    const skel = A.stage === 'bound' ? A.bones.map((b) => b.name) : A.rbones.map((b) => b.name);
+    return {
+      model: A.name, stage: A.stage, bound: A.stage === 'bound', bones: skel.length,
+      height_m: A.viewer.root ? +(A.localBox().max[1] - A.localBox().min[1]).toFixed(3) : null,
+      motion: A.clip ? { id: A.clip.id, name: A.clip.name, frame: Math.round(A.frame) } : null,
+      motions: A.clips.length,
+      agent: A.agentJob ? { busy: true, motion: A.clips.find((x) => x.id === A.agentJob.clip)?.name || A.agentJob.clip, seconds: Math.round((Date.now() - A.agentJob.t0) / 1000), phase: A.agentJob.phase || 'working' } : { busy: false },
+    };
+  }
+  // Открыть модель на вкладке «Анимации» и дождаться основы.
+  async function openAnim(name) {
+    if (name || !S.libSel) {
+      if (!name) throw new Error('No finished model is open; pass `model`.');
+      if (!S.library.some((x) => x.name === name)) await c.refreshLibrary();
+      const m = S.library.find((x) => x.name === name) || S.library.find((x) => x.name.toLowerCase() === String(name).toLowerCase());
+      if (!m) throw new Error(`Finished model not found: ${name}. Use list_models.`);
+      if (S.libSel !== m.name) await c.selectLibrary(m.name);
+    }
+    if (S.libTab !== 'anim') { flash(document.querySelector('#panel .lib-tabs')); await c.setLibTab('anim'); }
+    const ok = await until(() => A.name === S.libSel && A.st && !A.busy && A.viewer.root && A.st.base, 200000);
+    if (!ok) throw new Error('The model did not open in "Animations": ' + ([...document.querySelectorAll('.toast.err')].pop()?.textContent || 'no answer from the app') + '.');
+    return A;
+  }
+  function findMotion(ref) {
+    if (!ref) { if (A.clip) return A.clip; throw new Error('No motion is open; pass `motion`. Use list_motions.'); }
+    const r = String(ref).trim();
+    const hit = A.clips.find((x) => x.id === r) || A.clips.find((x) => x.name === r) || A.clips.find((x) => x.name.toLowerCase() === r.toLowerCase());
+    if (!hit) throw new Error(`Motion not found: ${ref}. Motions of ${A.name}: ${A.clips.map((x) => x.name).join(', ') || 'none'}.`);
+    return hit;
+  }
+  function needBound() {
+    if (A.stage !== 'bound') throw new Error(`${A.name} has no bound skeleton yet (stage: ${A.stage}). Use build_skeleton, then bind_skeleton.`);
+  }
+  async function openMotion(ref) {
+    needBound();
+    const m = findMotion(ref);
+    if (A.clip !== m) {
+      A.openClip(m.id);
+      await sleep(60);
+      flash(document.querySelector('#panel .clip-item.on'));
+    }
+    A.pause();
+    return m;
+  }
+  function motionRow(m) {
+    const k = (A.checks || []).find((x) => x.id === m.id);
+    const pack = A.packs.find((p) => p.id === m.pack);
+    return {
+      id: m.id, name: m.name, pack: pack?.name || null, frames: m.frames, fps: m.fps, seconds: +(m.frames / m.fps).toFixed(2), loop: !!m.loop,
+      keys: new Set(Object.values(m.keys).flatMap((ks) => ks.map((x) => x.f))).size,
+      ...(k ? {
+        mesh_stretch: k.stretch.edges ? { warning: true, ...k.stretch } : { warning: false },
+        sole_lowest_m: k.sole ? { y: k.sole.low, frame: k.sole.frame } : null,
+      } : {}),
+    };
+  }
+  function skeletonReport() {
+    const names = A.stage === 'bound' ? A.bones.map((b) => b.name) : A.rbones.map((b) => b.name);
+    const bad = (A.checks || []).filter((x) => x.stretch?.edges);
+    return {
+      ...animSummary(), bone_names: names,
+      // Точки прежнего скелета: с ними же он соберётся заново на том же месте.
+      ...(A.st.rig?.type === 'human' && A.st.rig.markers ? { points: Object.fromEntries(Object.entries(A.st.rig.markers).map(([k, p]) => [k, p.map((x) => +x.toFixed(4))])) } : {}), bind_report: A.stage === 'bound' ? A.st.report : null,
+      stretch_warnings: bad.map((x) => ({ motion: x.name, ...x.stretch })),
+    };
+  }
+  // Кадр без костей поверх модели: видно саму модель.
+  async function animShot({ side, bones = false } = {}) {
+    if (side) c.viewer.setView(side);
+    const g = A.group.visible;
+    const h = A.tc.getHelper();
+    const hv = h.visible;
+    A.group.visible = bones;
+    h.visible = false;
+    A.update();
+    try { return c.viewer.shot([]); } finally { A.group.visible = g; h.visible = hv; }
+  }
+  const loadImg = (src) => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
 
   async function findTask(ref, { required = true } = {}) {
     if (!ref) {
@@ -225,6 +344,8 @@ export function installMcp(c) {
         settings_open: !$('#modal').hidden,
         task: S.sel && S.task ? taskSummary(S.task) : null,
         model: S.libSel ? { name: S.libSel, shown: S.shown, tab: S.libTab } : null,
+        animation: S.libSel && S.libTab === 'anim' ? animSummary() : null,
+        busy_animator: await refreshAnimBusy(),
         form: view() === 'new_task_form' ? formSummary() : null,
         shown_in_viewport: S.shown,
         busy_task: busy ? { id: busy.id, name: busy.name } : null,
@@ -264,7 +385,7 @@ export function installMcp(c) {
       S.draft = c.freshDraft();
       S.draft.route = 'script';
       c.renderPanel();
-      await typeInto($('#f-name'), String(name).trim());
+      await typeInto('#f-name', String(name).trim());
       return formSummary();
     },
 
@@ -279,9 +400,41 @@ export function installMcp(c) {
         agent.effort = a.effort;
       }
       if (a.skip_spec_approval != null) agent.autoSpec = a.skip_spec_approval === true;
-      if (d.route !== 'script') { d.route = 'script'; c.renderPanel(); }
-      if (a.name != null) await typeInto($('#f-name'), String(a.name));
-      if (a.brief != null) await typeInto($('#f-brief'), String(a.brief));
+      // Генератор: всё, кроме платной кнопки. Поля генератора без route — тоже он.
+      const genFields = ['generator', 'with_texture', 'detail', 'height_m'].filter((k) => a[k] != null);
+      if (a.route != null && !['script', 'generator'].includes(a.route)) throw new Error('route must be "script" or "generator".');
+      if (a.route === 'script' && genFields.length) throw new Error(`${genFields.join(', ')}: only for route "generator".`);
+      const route = a.route || (genFields.length ? 'generator' : d.route);
+      const gen = {};
+      if (route === 'generator') {
+        let meta = c.genMeta(d.gen.model);
+        if (a.generator != null) {
+          const q = String(a.generator).trim().toLowerCase();
+          meta = S.meta.generators.find((g) => g.id.toLowerCase() === q || g.label.toLowerCase() === q) || S.meta.generators.find((g) => q.length > 3 && g.label.toLowerCase().startsWith(q));
+          if (!meta) throw new Error(`Unknown generator: ${a.generator}. Use: ${S.meta.generators.map((g) => g.label).join(', ')}.`);
+          if (meta.id !== d.gen.model) Object.assign(gen, { model: meta.id, detail: null });
+        }
+        if (a.with_texture != null) gen.texture = a.with_texture === true;
+        if (a.detail != null) {
+          if (!meta.detail) throw new Error(`${meta.label} has no detail setting.`);
+          const n = Math.round(Number(a.detail));
+          if (!(n >= meta.detail.min && n <= meta.detail.max)) throw new Error(`detail for ${meta.label} must be ${meta.detail.min}–${meta.detail.max} (${meta.detail.unit}).`);
+          gen.detail = n;
+        }
+        if (a.height_m != null) {
+          const n = Number(a.height_m);
+          if (!(n >= S.meta.height.min && n <= S.meta.height.max)) throw new Error(`height_m must be ${S.meta.height.min}–${S.meta.height.max}.`);
+          gen.height = n;
+        }
+      }
+      if (d.route !== route || Object.keys(gen).length) {
+        d.route = route;
+        Object.assign(d.gen, gen);
+        c.renderPanel();
+        flash(document.querySelector('#panel .gens') || $('#f-start'));
+      }
+      if (a.name != null) await typeInto('#f-name', String(a.name));
+      if (a.brief != null) await typeInto('#f-brief', String(a.brief));
       if (Object.keys(agent).length) {
         Object.assign(d.agent, agent);
         c.renderPanel();
@@ -311,6 +464,11 @@ export function installMcp(c) {
 
     async start_task() {
       if (view() !== 'new_task_form') throw new Error('The "New model" form is not open. Call new_task first.');
+      // Платную кнопку нажимает только владелец.
+      if (S.draft.route === 'generator') {
+        throw new Error(`The route is "generator": the paid button ($${c.genPrice(S.draft).toFixed(2)}) is pressed only by the owner in the window. Tell the owner the form is ready, then wait for the task with list_tasks.`);
+      }
+      await refreshAnimBusy();
       c.renderPanel();
       const problems = startProblems();
       if (problems.length) throw new Error('Cannot start: ' + problems.join('; ') + '.');
@@ -329,9 +487,8 @@ export function installMcp(c) {
       const tk = await openTask(await findTask(task));
       if (tk.state === 'done') throw new Error('The task is done. The owner can reopen it in the window ("Back to work").');
       if (tk.running) throw new Error('The agent is working. Wait (wait_for_task) or stop it (stop_task) first.');
-      const busy = busyTask();
-      if (busy && busy.id !== tk.id) throw new Error(`Another agent is running: ${busy.name} (${busy.id}). Wait for it first.`);
-      await typeInto($('#msg'), msg);
+      await mustBeFree();
+      await typeInto('#msg', msg);
       const mark = errMark();
       await press($('#chat-send') || $('#chat-start'));
       const ok = await until(async () => { await c.refreshTask(); return S.task?.running ? true : newErr(mark) ? 'failed' : null; }, 20000, 700);
@@ -342,8 +499,7 @@ export function installMcp(c) {
     async approve_spec({ task }) {
       const tk = await openTask(await findTask(task));
       if (tk.running) throw new Error('The agent is working. Wait (wait_for_task) first.');
-      const busy = busyTask();
-      if (busy && busy.id !== tk.id) throw new Error(`Another agent is running: ${busy.name} (${busy.id}). Wait for it first.`);
+      await mustBeFree();
       const mark = errMark();
       await press($('#q-ok'), 'No "ok" button: the agent has not shown anything to approve yet.');
       const ok = await until(async () => { await c.refreshTask(); return S.task?.running ? true : newErr(mark) ? 'failed' : null; }, 20000, 700);
@@ -434,6 +590,263 @@ export function installMcp(c) {
       toast(t('mcp.exporting', { fmt: String(format).toUpperCase(), name: out.name }));
       flash(document.querySelector('#model-bar .bar-dl button'));
       return out;
+    },
+
+    // ── анимации ──
+    async open_animation({ model }) {
+      await openAnim(model);
+      if (A.stage === 'bound') await A.recheck();
+      return { ...skeletonReport(), packs: A.packs.map((p) => p.name), motion_list: A.clips.map(motionRow) };
+    },
+
+    async build_skeleton({ model, points, pixels, replace }) {
+      await openAnim(model);
+      if (await refreshAnimBusy()) throw new Error('The motion agent is running. Wait (wait_for_animator) or stop it first.');
+      if (!points === !pixels) throw new Error('Pass exactly one of `points` (model coordinates, metres) or `pixels` (of a front screenshot_viewport picture).');
+      const src = points || pixels;
+      for (const k of POINTS) {
+        const v = src[k];
+        const okLen = pixels ? v?.length === 2 : v?.length === 2 || v?.length === 3;
+        if (!Array.isArray(v) || !okLen || !v.every(Number.isFinite)) throw new Error(`${k}: expected ${pixels ? '[x, y] in pixels' : '[x, y] or [x, y, z] in metres'}.`);
+      }
+      if ((A.rbones.length || A.st.skin) && replace !== true) {
+        throw new Error(`${A.name} already has a skeleton (${A.rbones.length || A.bones.length} bones). Pass replace:true to build it again: motions stay, the binding is recalculated.`);
+      }
+      // Пять точек проверяем до того, как трогать прежний скелет.
+      A.closeClip(false);
+      A.editing = true;
+      await A.show();
+      c.viewer.setView('front');
+      await sleep(80);
+      const box = A.localBox();
+      const found = {};
+      const back = async (msg) => { A.editing = false; A.fromRig(); await A.show(); A.onChange(); throw new Error(msg); };
+      for (const k of POINTS) {
+        let p = src[k];
+        if (pixels) {
+          // Пиксели снимка screenshot_viewport: он не шире 1400 точек, окно — в своих.
+          const el = c.viewer.renderer.domElement;
+          const r = el.getBoundingClientRect();
+          const w = Math.round(el.width * Math.min(1, 1400 / el.width));
+          p = A.inside({ clientX: r.left + (p[0] / w) * r.width, clientY: r.top + (p[1] / w) * r.width });
+          if (!p) await back(`${k}: there is no model under pixel ${src[k].join(', ')}. Take screenshot_viewport {view:"front"} and pick pixels on it.`);
+        } else {
+          if ([0, 1].some((i) => p[i] < box.min[i] - 0.02 || p[i] > box.max[i] + 0.02)) await back(`${k}: ${p.join(', ')} is outside the model: x ${box.min[0].toFixed(2)}…${box.max[0].toFixed(2)}, y ${box.min[1].toFixed(2)}…${box.max[1].toFixed(2)}.`);
+          p = p.length === 3 ? [...p] : A.insideAt(p[0], p[1]);
+          if (!p) await back(`${k}: there is no model at x ${src[k][0]}, y ${src[k][1]} seen from the front.`);
+        }
+        found[k] = p;
+      }
+      if (!(found.chin[1] > found.groin[1] && found.groin[1] > found.knee[1] && found.chin[1] > found.elbow[1])) await back('The points do not look like a standing person: chin must be above groin and elbow, groin above knee.');
+      // Прежний скелет мог быть выправлен руками: движения записаны под него.
+      const old = A.clips.length ? structuredClone(A.st.rig?.joints || {}) : {};
+      A.way = 'points';
+      await A.clearSkeleton(false);
+      for (const k of POINTS) { await A.setPoint(k, found[k]); await sleep(250); }
+      if (!A.st?.rig) throw new Error('The skeleton was not saved.');
+      const now = A.st.rig.joints || {};
+      const moved = Object.keys(old).filter((k) => now[k] && !/finger|thumb|handEnd/i.test(k)).map((k) => [k, Math.hypot(...old[k].map((v, i) => v - now[k][i]))]).sort((x, y) => y[1] - x[1])[0];
+      const shifted = moved && moved[1] > 0.02 ? `The new skeleton differs from the previous one (joint ${moved[0]} moved ${(moved[1] * 100).toFixed(0)} cm): existing motions keep their keys but their poses will look different. Check them with motion_sheet after bind_skeleton.` : null;
+      return { ...skeletonReport(), ...(shifted ? { warning: shifted } : {}), points: Object.fromEntries(POINTS.map((k) => [k, found[k].map((x) => +x.toFixed(4))])), next: 'bind_skeleton' };
+    },
+
+    async bind_skeleton({ model }) {
+      await openAnim(model);
+      if (await refreshAnimBusy()) throw new Error('The motion agent is running. Wait (wait_for_animator) or stop it first.');
+      if (!A.st.rig) throw new Error('No skeleton yet. Use build_skeleton first.');
+      const mark = errMark();
+      flash([...document.querySelectorAll('#panel .btn.primary')][0]);
+      await A.bind();
+      if (A.stage !== 'bound') throw new Error('Not bound: ' + (newErr(mark) || 'no answer from Blender') + '.');
+      return skeletonReport();
+    },
+
+    async bend_check({ model, amount = 1, view: side = 'q34' }) {
+      await openAnim(model);
+      needBound();
+      if (!SIDES.includes(side)) throw new Error(`view must be one of: ${SIDES.join(', ')}.`);
+      const k = Math.min(1, Math.max(0, Number(amount)));
+      if (A.clip) A.closeClip();
+      A.setBend(k);
+      A.onChange();
+      await sleep(80);
+      return { image: await animShot({ side }), info: { model: A.name, amount: k, view: side } };
+    },
+
+    async list_motions({ model }) {
+      await openAnim(model);
+      if (A.stage === 'bound') await A.recheck();
+      return { model: A.name, stage: A.stage, packs: A.packs.map((p) => p.name), motions: A.clips.map(motionRow) };
+    },
+
+    async create_motion({ model, name, pack, frames = 30, fps = 30, loop = true }) {
+      await openAnim(model);
+      needBound();
+      const nm = String(name || '').trim();
+      if (!nm) throw new Error('name is required.');
+      if (A.clips.some((x) => x.name.toLowerCase() === nm.toLowerCase())) throw new Error(`A motion named "${nm}" already exists.`);
+      if (!Number.isInteger(frames) || frames < 2 || frames > 2000) throw new Error('frames must be an integer 2–2000.');
+      if (![24, 30, 60].includes(fps)) throw new Error('fps must be 24, 30 or 60.');
+      let p = pack ? A.packs.find((x) => x.name.toLowerCase() === String(pack).trim().toLowerCase()) : A.packs[0];
+      if (!p) { p = await A.newPack(); if (pack) { p.name = String(pack).trim(); await A.savePacks(); } }
+      const m = await A.addClip(p.id, { name: nm.slice(0, 60), frames, fps, loop: loop !== false });
+      await A.flushClip();
+      flash(document.querySelector('#panel .clip-item.on'));
+      return motionRow(m);
+    },
+
+    async delete_motion({ model, motion, confirm }) {
+      if (confirm !== true) throw new Error('Pass confirm:true to delete a motion.');
+      if (!motion) throw new Error('motion is required.');
+      await openAnim(model);
+      const m = await openMotion(motion);
+      if (A.agentJob?.clip === m.id) throw new Error('The agent is working on this motion. Stop it first.');
+      flash(document.querySelector('#panel .anim-clip .btn.danger'));
+      await sleep(350);
+      await A.removeClip(false);
+      return { deleted: m.id, name: m.name, motions_left: A.clips.map((x) => x.name) };
+    },
+
+    async ask_animator({ model, motion, text, agent_model }) {
+      const msg = String(text || '').trim();
+      if (!msg) throw new Error('text is required.');
+      if (msg.length > 8000) throw new Error('text is too long (8000 characters at most).');
+      await openAnim(model);
+      await mustBeFree();
+      const m = await openMotion(motion);
+      if (agent_model != null) A.agentModel = pickModel(agent_model, { critic: true });
+      if (!A.agentOpen) await A.openAgent();
+      await sleep(120);
+      await typeInto(A.agentCard.querySelector('textarea'), msg);
+      const mark = errMark();
+      flash(A.agentCard.querySelector('.btn.primary'));
+      const job = await A.sendAgent(msg);
+      if (!job) throw new Error('Not sent: ' + (newErr(mark) || 'the agent did not start') + '.');
+      return { started: true, model: A.name, motion: m.name, next: 'wait_for_animator' };
+    },
+
+    async wait_for_animator({ timeout_s = 60 }) {
+      const end = Date.now() + Math.min(120, Math.max(1, timeout_s)) * 1000;
+      if (!A.agentJob && !A.agentLast) {
+        const b = await refreshAnimBusy();
+        if (!b) throw new Error('The motion agent is not running.');
+        await openAnim(b.model);
+      }
+      while (A.agentJob && Date.now() < end) await sleep(500);
+      if (A.agentJob) return { finished: false, ...animSummary() };
+      const r = A.agentLast;
+      if (!r) return { finished: !(await refreshAnimBusy()), note: 'The agent works on a model that is not open; call open_animation.' };
+      if (r.state === 'done' && A.stage === 'bound') await A.recheck();
+      const m = A.clips.find((x) => x.id === r.clip);
+      return {
+        finished: true, ok: r.state === 'done', reply: r.reply || null, error: r.error ? errText(r.error) : null,
+        joins: (r.joins || []).map((j) => ({ frame: j.frame, same_pose_as: j.motion, at_frame: j.at })), hips_moved_cm: r.lift || 0,
+        motion: m ? motionRow(m) : null,
+      };
+    },
+
+    async stop_animator() {
+      if (!A.agentJob) {
+        const b = await refreshAnimBusy();
+        if (!b) return { stopped: false, reason: 'The motion agent is not running.' };
+        await openAnim(b.model);
+        await until(() => A.agentJob, 5000);
+      }
+      const job = A.agentJob;
+      if (!job) return { stopped: false, reason: 'The motion agent has just finished.' };
+      flash(A.agentCard.querySelector('.link-btn'));
+      await A.api(`/agent/${job.id}/stop`, { method: 'POST' });
+      await until(() => A.agentJob !== job, 20000);
+      return { stopped: A.agentJob !== job, ...animSummary() };
+    },
+
+    async get_motion_messages({ model, motion, limit = 30 }) {
+      await openAnim(model);
+      const m = findMotion(motion);
+      const log = await A.api(`/chat/${m.id}`);
+      return {
+        motion: m.name,
+        messages: log.slice(-Math.min(60, Math.max(1, limit | 0))).map((x) => ({
+          role: x.role, text: x.role === 'error' ? errText({ code: x.code, params: x.params, error: x.text }) : x.text,
+          ...(x.joins ? { joins: x.joins } : {}), ...(x.lift ? { hips_moved_cm: x.lift } : {}),
+        })),
+      };
+    },
+
+    async screenshot_motion({ model, motion, frame = 0, view: side, bones = false }) {
+      await openAnim(model);
+      if (side && !SIDES.includes(side)) throw new Error(`view must be one of: ${SIDES.join(', ')}.`);
+      const m = await openMotion(motion);
+      if (!(frame >= 0 && frame <= m.frames)) throw new Error(`frame must be 0–${m.frames}.`);
+      A.setFrame(frame);
+      await sleep(80);
+      return { image: await animShot({ side, bones: bones === true }), info: { model: A.name, motion: m.name, frame, of: m.frames, view: side || 'current' } };
+    },
+
+    async motion_sheet({ model, motion, frames, views }) {
+      await openAnim(model);
+      const m = await openMotion(motion);
+      const fs = Array.isArray(frames) && frames.length ? frames.map(Number) : [...new Set([0, 1, 2, 3, 4, 5].map((i) => Math.round((m.frames * i) / (m.loop ? 6 : 5))))];
+      if (fs.length > 12 || fs.some((f) => !(f >= 0 && f <= m.frames))) throw new Error(`frames: up to 12 numbers 0–${m.frames}.`);
+      const vs = Array.isArray(views) && views.length ? views : ['front', 'right', 'back'];
+      if (vs.length > 4 || vs.some((v) => !SIDES.includes(v))) throw new Error(`views: up to 4 of ${SIDES.join(', ')}.`);
+      const was = A.frame;
+      // Камера — одна на весь столбец: по кадрам видно, как тело сдвигается.
+      const S1 = Math.min(320, Math.floor(1560 / fs.length));
+      const pad = 22;
+      const cv = document.createElement('canvas');
+      cv.width = S1 * fs.length;
+      cv.height = (S1 + pad) * vs.length;
+      const g = cv.getContext('2d');
+      g.fillStyle = '#1c2026';
+      g.fillRect(0, 0, cv.width, cv.height);
+      g.font = '13px system-ui, sans-serif';
+      for (let r = 0; r < vs.length; r++) {
+        A.setFrame(0);
+        c.viewer.setView(vs[r]);
+        for (let i = 0; i < fs.length; i++) {
+          A.setFrame(fs[i]);
+          const img = await loadImg(await animShot());
+          const k = Math.min(img.width, img.height);
+          g.drawImage(img, (img.width - k) / 2, (img.height - k) / 2, k, k, i * S1, r * (S1 + pad) + pad, S1, S1);
+          g.fillStyle = '#e8eaf0';
+          g.fillText(`${vs[r]} · ${fs[i]}`, i * S1 + 8, r * (S1 + pad) + 15);
+        }
+      }
+      A.setFrame(was);
+      return { image: cv.toDataURL('image/png'), info: { model: A.name, motion: m.name, frames: fs, views: vs, layout: 'columns — frames, rows — views' } };
+    },
+
+    async export_anim_prepare({ model, pack, format }) {
+      await openAnim(model);
+      needBound();
+      await A.flushClip();
+      const p = pack ? A.packs.find((x) => x.name.toLowerCase() === String(pack).trim().toLowerCase()) : null;
+      if (pack && !p) throw new Error(`Pack not found: ${pack}. Packs: ${A.packs.map((x) => x.name).join(', ') || 'none'}.`);
+      const clips = A.clips.filter((x) => (!p || x.pack === p.id) && Object.keys(x.keys).length);
+      if (!clips.length) throw new Error('No motions with keys to export.');
+      toast(t('mcp.exporting', { fmt: String(format).toUpperCase(), name: A.name }));
+      const { path, file } = await A.buildExport(p?.id || null, clips);
+      return {
+        path, name: file, face: A.name, fps: Math.max(...clips.map((x) => x.fps)),
+        info: { model: A.name, bones: A.bones.length, motions: clips.map((x) => ({ name: exportName(x), frames: x.frames, fps: x.fps, seconds: +(x.frames / x.fps).toFixed(2) })) },
+      };
+    },
+
+    async paint_prepare({ model }) {
+      await openAnim(model);
+      const m = S.library.find((x) => x.name === A.name);
+      if (!m?.paint) throw new Error(`${A.name} did not come from a 3DPainter project, so there is no project to save into. Use export_animation instead.`);
+      const mark = errMark();
+      const info = await c.paintProject(m);
+      if (!info) throw new Error(newErr(mark) || 'The model has no bound skeleton yet.');
+      return { name: m.name, project: info.project, file: info.file };
+    },
+
+    async paint_saved({ name, path }) {
+      await api(`/painter/model/${encodeURIComponent(name)}/saved`, { method: 'POST', body: { path } });
+      toast(t('paint.saved', { path }));
+      return { ok: true };
     },
 
     async mark_done({ task }) {

@@ -45,13 +45,32 @@ const INSTRUCTIONS =
   'send_message → when stage 5 is done: screenshot_viewport to check, export_model {folder}.\n' +
   'Only one agent runs at a time across all tasks: start the next task after the previous turn has finished. ' +
   'A turn can take 10–40 minutes; wait_for_task returns after at most 120 s with progress, call it again. ' +
-  'The paid image-to-3D generator, animation, "Improve model" and Painter bridge are not available here.';
+  'Image-to-3D generator: fill_task_form {route:"generator", generator, with_texture, detail, height_m} fills the ' +
+  'whole form and returns the price, but the paid button is pressed only by the owner — tell them it is ready.\n' +
+  'Animation of a finished model: open_animation {model} → build_skeleton {points} (humans: chin, wrist, elbow, ' +
+  'knee, groin) → bind_skeleton → bend_check → create_motion → ask_animator {motion, text} → wait_for_animator ' +
+  '(repeat until finished:true) → motion_sheet or screenshot_motion to check → export_animation {folder}. The ' +
+  'animator sees the other motions of the same pack: name them in the text to start or end with their pose; ' +
+  '`joins` in the answer is measured by the app. The motion agent and the modeling agent share one slot. ' +
+  '"Improve model", drawing a skeleton bone by bone and editing single keys are not available here.';
+
+// Общие поля инструментов анимации.
+const VIEWS = ['front', 'q34', 'right', 'back', 'left', 'top'];
+const M_MODEL = { type: 'string', description: 'Finished model name (folder in out/). Default: the open model.' };
+const M_MOTION = { type: 'string', description: 'Motion name or id. Default: the open motion.' };
+const M_VIEW = { type: 'string', enum: VIEWS, description: 'Camera side; q34 — three-quarter.' };
+const M_POINTS = (description, minItems, maxItems) => ({
+  type: 'object', description,
+  properties: Object.fromEntries([['chin', 'chin (neck meets head)'], ['wrist', 'wrist of either hand'], ['elbow', 'elbow of either arm'], ['knee', 'knee of either leg'], ['groin', 'groin']]
+    .map(([k, d]) => [k, { type: 'array', items: { type: 'number' }, minItems, maxItems, description: d }])),
+  required: ['chin', 'wrist', 'elbow', 'knee', 'groin'],
+});
 
 // Инструменты — действия человека в окне. where: page — делает страница; main — оболочка.
 const TOOLS = [
   {
     name: 'get_state',
-    description: 'What the window shows now: open view (new task form / task / finished model), the open task with its status, stage and what it waits for, the form fields, which task is busy, Blender and setup problems.',
+    description: 'What the window shows now: open view (new task form / task / finished model), the open task with its status, stage and what it waits for, the form fields, which task is busy, what is open in "Animations" (model, bound or not, selected motion, animator busy or not), Blender and setup problems.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -85,7 +104,7 @@ const TOOLS = [
   },
   {
     name: 'fill_task_form',
-    description: 'Fill fields of the open "New model" form. Only the fields you pass change. The build route is always "agent by script".',
+    description: 'Fill fields of the open "New model" form. Only the fields you pass change. Route "script" — an agent builds in Blender; "generator" — a paid image-to-3D generator. For the generator the answer has price_usd and ready; the paid button is pressed only by the owner.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -95,6 +114,11 @@ const TOOLS = [
         effort: { type: 'string', enum: ['medium', 'high', 'max'], description: 'Depth of the modeler.' },
         critic: { type: 'string', description: 'Reviewer agent before delivery: "opus", "sonnet", "haiku", "fable", an exact id, or "off".' },
         skip_spec_approval: { type: 'boolean', description: 'true — the agent shows the spec and builds on without waiting for "ok".' },
+        route: { type: 'string', enum: ['script', 'generator'], description: 'How the model is made. Default: keep the current one.' },
+        generator: { type: 'string', description: 'Generator: "Tripo P2" (characters, clean quads), "Trellis 2", "Hunyuan 3.1 Rapid", or its exact id.' },
+        with_texture: { type: 'boolean', description: 'Generator: make a texture too.' },
+        detail: { type: 'integer', description: 'Generator: detail — faces for Tripo P2 (500–25000), vertices for Trellis 2 (5000–200000).' },
+        height_m: { type: 'number', description: 'Generator: real height of the model in metres.' },
       },
     },
   },
@@ -112,7 +136,7 @@ const TOOLS = [
   },
   {
     name: 'start_task',
-    description: 'Press "Create and start the agent" in the filled form: the task is created and its agent starts at stage 0 (spec). Fails if another agent is running or setup is incomplete.',
+    description: 'Press "Create and start the agent" in the filled form (route "script" only): the task is created and its agent starts at stage 0 (spec). Fails if another agent is running or setup is incomplete.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -195,6 +219,141 @@ const TOOLS = [
         folder: { type: 'string', description: 'Absolute destination folder, inside a folder allowed in Settings ▸ Claude access. Created if missing.' },
         file_name: { type: 'string', description: 'File name to write. Default: <model>.<format>.' },
         overwrite: { type: 'boolean', description: 'Replace an existing file. Default false — an existing file is an error.' },
+      },
+      required: ['folder'],
+    },
+  },
+  {
+    name: 'open_animation',
+    description: 'Open a finished model on its "Animations" tab. Returns the stage (points / skeleton / bound), bone count and names, the five points of a human skeleton (pass them to build_skeleton to rebuild it in place), height, packs, motions with lengths, and stretch warnings.',
+    inputSchema: { type: 'object', properties: { model: M_MODEL } },
+  },
+  {
+    name: 'build_skeleton',
+    description: '"Human by points": build a human skeleton from five points of a standing model seen from the front; the other side is mirrored, both hands get fingers (25 bones). Then call bind_skeleton. Give `points` or `pixels`.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        model: M_MODEL,
+        points: M_POINTS('Model coordinates in metres: X to the character\'s left, Y up from the floor, Z forward. [x, y] is enough — the depth is taken from the middle of the body; [x, y, z] is used as is.', 2, 3),
+        pixels: M_POINTS('Pixels of the picture returned by screenshot_viewport {view:"front"} on this tab.', 2, 2),
+        replace: { type: 'boolean', description: 'Required to replace an existing skeleton. Motions keep their keys, but if the old skeleton was adjusted by hand their poses will change; the answer warns about it.' },
+      },
+    },
+  },
+  {
+    name: 'bind_skeleton',
+    description: 'Press "Bind": Blender calculates weights (seconds to a few minutes) and the tool waits for it. Returns bone count and names, the bind report and stretch warnings over all motions.',
+    inputSchema: { type: 'object', properties: { model: M_MODEL } },
+  },
+  {
+    name: 'bend_check',
+    description: 'Bend test of the bound model: arms, legs, body and fingers bend at once. Returns a PNG.',
+    inputSchema: {
+      type: 'object',
+      properties: { model: M_MODEL, amount: { type: 'number', minimum: 0, maximum: 1, description: 'How far to bend, 0–1 (default 1).' }, view: M_VIEW },
+    },
+  },
+  {
+    name: 'list_motions',
+    description: 'Motions of a model: name, pack, frames, fps, seconds, loop, keys, mesh stretch warning and the lowest point of the soles (metres, floor = 0).',
+    inputSchema: { type: 'object', properties: { model: M_MODEL } },
+  },
+  {
+    name: 'create_motion',
+    description: 'Create an empty motion and open it. Then ask_animator to fill it.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        model: M_MODEL,
+        name: { type: 'string', description: 'Motion name; also the clip name in the exported file.' },
+        pack: { type: 'string', description: 'Pack name; created if missing. Default: the first pack.' },
+        frames: { type: 'integer', minimum: 2, maximum: 2000, description: 'Length in frames (default 30).' },
+        fps: { type: 'integer', enum: [24, 30, 60], description: 'Frames per second (default 30).' },
+        loop: { type: 'boolean', description: 'Looped motion (default true).' },
+      },
+      required: ['name'],
+    },
+  },
+  {
+    name: 'delete_motion',
+    description: 'Delete a motion for good. Requires confirm:true.',
+    inputSchema: { type: 'object', properties: { model: M_MODEL, motion: M_MOTION, confirm: { type: 'boolean', description: 'Must be true.' } }, required: ['motion', 'confirm'] },
+  },
+  {
+    name: 'ask_animator',
+    description: 'Give the motion agent a task for a motion (new, or a correction of the present one) and return at once; then wait_for_animator. Name other motions of the pack to start or end with their exact pose. It takes several minutes; uses the owner\'s Claude account.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        model: M_MODEL, motion: M_MOTION,
+        text: { type: 'string', description: 'What the character does, in words.' },
+        agent_model: { type: 'string', description: '"opus", "sonnet", "haiku", "fable" or an exact id. Default: the last one chosen in the window.' },
+      },
+      required: ['text'],
+    },
+  },
+  {
+    name: 'wait_for_animator',
+    description: 'Wait until the motion agent finishes, at most timeout_s seconds. Returns finished, its reply, joins (frames that match other motions exactly, measured by the app), hips_moved_cm (how far the app itself raised or, if negative, lowered the hips to put the soles on the floor), mesh stretch and the lowest sole point.',
+    inputSchema: { type: 'object', properties: { timeout_s: { type: 'number', minimum: 1, maximum: 120, description: 'Max wait in seconds (1–120, default 60).' } } },
+  },
+  {
+    name: 'stop_animator',
+    description: 'Stop the running motion agent.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'get_motion_messages',
+    description: 'Chat of a motion: tasks given and agent replies.',
+    inputSchema: { type: 'object', properties: { model: M_MODEL, motion: M_MOTION, limit: { type: 'integer', minimum: 1, maximum: 60, description: 'Max messages, newest last (default 30).' } } },
+  },
+  {
+    name: 'screenshot_motion',
+    description: 'PNG of the model in a motion at a given frame, from a given side.',
+    inputSchema: {
+      type: 'object',
+      properties: { model: M_MODEL, motion: M_MOTION, frame: { type: 'number', minimum: 0, description: 'Frame (default 0).' }, view: M_VIEW, bones: { type: 'boolean', description: 'Draw bones over the model (default false).' } },
+    },
+  },
+  {
+    name: 'motion_sheet',
+    description: 'One PNG with several frames of a motion from several sides: columns — frames, rows — views.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        model: M_MODEL, motion: M_MOTION,
+        frames: { type: 'array', items: { type: 'number' }, maxItems: 12, description: 'Frames; default — six evenly spread.' },
+        views: { type: 'array', items: { type: 'string', enum: VIEWS }, maxItems: 4, description: 'Sides; default front, right, back.' },
+      },
+    },
+  },
+  {
+    name: 'export_animation',
+    description: 'Save the model with its skeleton and motions into a folder, in real metres, standing on the floor. Looped motions get the suffix "-loop". A model with a 3DPainter face comes as a zip with its face files.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        model: M_MODEL,
+        format: { type: 'string', enum: ['glb', 'fbx', 'blend'], description: 'Default glb.' },
+        pack: { type: 'string', description: 'Only this pack. Default: all motions.' },
+        folder: { type: 'string', description: 'Absolute destination folder, inside a folder allowed in Settings ▸ Claude access. Created if missing.' },
+        file_name: { type: 'string', description: 'File name to write. Default: <model>_<pack or anim>.<format>.' },
+        overwrite: { type: 'boolean', description: 'Replace an existing file. Default false — an existing file is an error.' },
+      },
+      required: ['folder'],
+    },
+  },
+  {
+    name: 'save_to_painter',
+    description: '"Save to 3DPainter": write the .3dpaint project of a model that came from 3DPainter, with the skeleton and motions added; layers and face stay as they were.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        model: M_MODEL,
+        folder: { type: 'string', description: 'Absolute destination folder, inside a folder allowed in Settings ▸ Claude access.' },
+        file_name: { type: 'string', description: 'File name. Default: the name of the original project.' },
+        overwrite: { type: 'boolean', description: 'Replace an existing file. Default false.' },
       },
       required: ['folder'],
     },
@@ -437,8 +596,18 @@ class McpServer {
         case 'screenshot_window': return await this._windowShot();
         case 'add_references': return await this._addRefs(args);
         case 'export_model': return await this._export(args);
+        case 'export_animation': return await this._exportAnim(args);
+        case 'save_to_painter': return await this._savePaint(args);
+        case 'open_animation': case 'build_skeleton': case 'list_motions': case 'create_motion': case 'ask_animator':
+          return text(await this._page(name, args, 240));          // первый раз модель готовит Blender
+        case 'bind_skeleton': return text(await this._page(name, args, 330));
+        case 'wait_for_animator': {
+          const lim = Math.min(120, Math.max(1, Number(args.timeout_s) || 60));
+          return text(await this._page(name, { timeout_s: lim }, lim + 15));
+        }
+        case 'bend_check': case 'screenshot_motion': case 'motion_sheet':
         case 'screenshot_viewport': {
-          const r = await this._page(name, args, 30);
+          const r = await this._page(name, args, name === 'screenshot_viewport' ? 30 : 240);
           const data = /^data:image\/png;base64,(.+)$/.exec(r?.image || '');
           if (!data) return fail('No image.');
           return { content: [{ type: 'image', data: data[1], mimeType: 'image/png' }, { type: 'text', text: JSON.stringify(r.info) }] };
@@ -513,45 +682,97 @@ class McpServer {
     return text(await this._page('add_references', { files, replace: replace === true }, 60));
   }
 
+  // Куда писать: папка разрешена, имя — просто имя. Ошибка — строкой.
+  _target(args) {
+    if (typeof args.folder !== 'string' || !path.isAbsolute(expand(args.folder))) return { error: 'folder must be an absolute path.' };
+    const dir = this.allowed(args.folder);
+    if (!dir) return { error: this.deniedText(args.folder) };
+    if (args.file_name != null && (typeof args.file_name !== 'string' || !/^[^/\\]+$/.test(args.file_name) || args.file_name.startsWith('.'))) {
+      return { error: 'file_name must be a plain file name without folders.' };
+    }
+    return { dir };
+  }
+
+  // Записать целиком: сперва рядом во временный файл, потом на место.
+  _write(dst, buf) {
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    try {
+      fs.writeFileSync(dst + '.part', buf);
+      fs.renameSync(dst + '.part', dst);
+    } catch (e) {
+      try { fs.rmSync(dst + '.part', { force: true }); } catch { /* нечего */ }
+      throw e;
+    }
+  }
+
   async _export(args) {
     const fmt = args.format || 'glb';
     if (!FORMATS.includes(fmt)) return fail(`format must be one of: ${FORMATS.join(', ')}.`);
-    if (typeof args.folder !== 'string' || !path.isAbsolute(expand(args.folder))) return fail('folder must be an absolute path.');
-    const dir = this.allowed(args.folder);
-    if (!dir) return fail(this.deniedText(args.folder));
-    if (args.file_name != null && (typeof args.file_name !== 'string' || !/^[^/\\]+$/.test(args.file_name) || args.file_name.startsWith('.'))) {
-      return fail('file_name must be a plain file name without folders.');
-    }
+    const to = this._target(args);
+    if (to.error) return fail(to.error);
     // Страница открывает, что выгружаем, и говорит, какой это файл.
     const src = await this._page('export_prepare', { ...args, format: fmt }, 30);
-    const want = fmt === 'obj' ? '.zip' : '.' + fmt;
-    let name = args.file_name || `${src.name}${fmt === 'obj' ? '_obj.zip' : '.' + fmt}`;
-    if (!name.toLowerCase().endsWith(want)) name += want;
-    const dst = path.join(dir, name);
-    if (fs.existsSync(dst) && args.overwrite !== true) return fail(`File exists: ${dst}. Pass overwrite:true to replace it.`);
+    return this._deliver(args, to.dir, fmt, src, fmt === 'obj' ? `${src.name}_obj` : src.name);
+  }
 
+  async _exportAnim(args) {
+    const fmt = args.format || 'glb';
+    if (!['glb', 'fbx', 'blend'].includes(fmt)) return fail('format must be glb, fbx or blend.');
+    const to = this._target(args);
+    if (to.error) return fail(to.error);
+    const src = await this._page('export_anim_prepare', { model: args.model, pack: args.pack, format: fmt }, 240);
+    return this._deliver(args, to.dir, fmt, src, src.name);
+  }
+
+  // Взять файл у сервера студии (он переводит форматы) и положить в папку.
+  async _deliver(args, dir, fmt, src, stem) {
     const q = new URLSearchParams({ path: src.path, fmt, name: src.name });
     if (src.face) q.set('face', src.face);
+    if (src.fps) q.set('fps', String(src.fps));
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), 180000);
+    const place = (ext) => {
+      let name = args.file_name || stem + ext;
+      if (!name.toLowerCase().endsWith(ext)) name = name.replace(/\.(glb|fbx|blend|obj|zip)$/i, '') + ext;
+      const dst = path.join(dir, name);
+      return { dst, taken: fs.existsSync(dst) && args.overwrite !== true };
+    };
+    const busy = (dst) => fail(`File exists: ${dst}. Pass overwrite:true to replace it.`);
     try {
+      const guess = place(fmt === 'obj' ? '.zip' : '.' + fmt);
+      if (guess.taken) return busy(guess.dst);
       const r = await fetch(`${this.serverUrl()}api/export?${q}`, { signal: ctl.signal });
       if (!r.ok) {
         const e = await r.json().catch(() => ({}));
         return fail(`Export failed: ${e.error || r.statusText}`);
       }
       const buf = Buffer.from(await r.arrayBuffer());
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(dst + '.part', buf);
-      fs.renameSync(dst + '.part', dst);
+      // С лицом из 3DPainter сервер отдаёт zip — и расширение должно быть zip.
+      const zip = buf.length > 4 && buf.readUInt32LE(0) === 0x04034b50;
+      const { dst, taken } = zip ? place('.zip') : guess;
+      if (taken) return busy(dst);
+      this._write(dst, buf);
       await this._page('notify', { key: 'mcp.exported', params: { path: dst } }, 5).catch(() => {});
-      return text({ saved: dst, bytes: buf.length, source: src.path, format: fmt });
+      return text({ saved: dst, bytes: buf.length, source: src.path, format: fmt, ...(src.info || {}) });
     } catch (e) {
-      try { fs.rmSync(dst + '.part', { force: true }); } catch { /* нечего */ }
       return fail(e.name === 'AbortError' ? 'Export timed out after 180 s.' : `Export failed: ${e.message}`);
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async _savePaint(args) {
+    const to = this._target(args);
+    if (to.error) return fail(to.error);
+    const src = await this._page('paint_prepare', { model: args.model }, 240);
+    let name = args.file_name || path.basename(src.file || `${src.name}.3dpaint`);
+    if (!/\.3dpaint$/i.test(name)) name += '.3dpaint';
+    const dst = path.join(to.dir, name);
+    if (fs.existsSync(dst) && args.overwrite !== true) return fail(`File exists: ${dst}. Pass overwrite:true to replace it.`);
+    const buf = fs.readFileSync(path.join(this.workspace(), src.project));
+    this._write(dst, buf);
+    await this._page('paint_saved', { name: src.name, path: dst }, 10).catch(() => {});
+    return text({ saved: dst, bytes: buf.length, model: src.name });
   }
 }
 

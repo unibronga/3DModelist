@@ -3,7 +3,7 @@
 # кадры, столбцы — спереди, сбоку (правый бок персонажа), сзади. Пол —
 # серая плоскость: видно, где стопа стоит, а где проваливается.
 #
-#   blender --background --factory-startup --python-expr <код> -- anim.glb out.png frames
+#   blender --background --factory-startup --python-expr <код> -- anim.glb out.png frames fps
 #   frames — номера кадров через запятую.
 
 import sys
@@ -12,9 +12,13 @@ import bpy
 import numpy as np
 from mathutils import Vector
 
-src, out, frames = sys.argv[sys.argv.index('--') + 1:][:3]
+src, out, frames, fps = sys.argv[sys.argv.index('--') + 1:][:4]
 frames = [int(x) for x in frames.split(',') if x.strip()]
 bpy.ops.wm.read_factory_settings(use_empty=True)
+# В GLB время — в секундах: скорость сцены — до импорта, иначе «кадр 48» при
+# 30 к/с окажется шестидесятым (у Blender по умолчанию 24).
+bpy.context.scene.render.fps = int(fps)
+bpy.context.scene.render.fps_base = 1.0
 bpy.ops.import_scene.gltf(filepath=src)
 sc = bpy.context.scene
 arm = next((o for o in sc.objects if o.type == 'ARMATURE'), None)

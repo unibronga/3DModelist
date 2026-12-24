@@ -15,7 +15,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { writeGlb } from './glb.js';
 import { el, api, fileUrl, toast, errText, money } from './ui.js';
 import { t, has } from './i18n.js';
-import { HUMAN_POINTS, HUMAN_BONES, MIRRORED, buildHuman, centerX, mirror, pairOf, pairBone, sideOf, handFingers } from './anim-rig.js';
+import { HUMAN_POINTS, HUMAN_BONES, MIRRORED, buildHuman, centerX, mirror, pairOf, pairBone, sideOf, handFingers, bothFingers } from './anim-rig.js';
 import { newClip, sample, setKey, deleteKey, moveKey, keyAt, keyFrames, bake } from './anim-clip.js';
 import { Timeline, inlineRename } from './timeline.js';
 import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js';
@@ -194,9 +194,10 @@ export class Animator {
       let st = await api(`/anim/${enc(name)}`);
       if (this.name !== name) return;
       this.st = st;
-      // Основы нет или она из 0.5.0 (там лево-право угадывалось по ширине и
-      // модель могла остаться боком) — подготовить заново; скелет повернётся с ней.
-      if (!st.base || st.baseV < 2) st = await this.run('prepare', () => api(`/anim/${enc(name)}/prepare`, { method: 'POST', body: {} }));
+      // Основы нет или она прежняя: до 0.5.1 лево-право угадывалось по ширине,
+      // до 0.10 модель генератора бралась ростом 1 м. Сервер подготовит заново
+      // и переведёт скелет и движения вместе с ней (anim.mjs, toMeters).
+      if (!st.base || st.baseV < 3) st = await this.run('prepare', () => api(`/anim/${enc(name)}/prepare`, { method: 'POST', body: {} }));
       if (this.name !== name || !st) return;
       this.st = st;
       this.clips = st.clips || [];
@@ -204,7 +205,8 @@ export class Animator {
       this.fromRig();
       await this.show();
       const run = (await this.api('/agent').catch(() => []))[0];
-      if (run && this.name === name) { this.agentJob = { id: run.id, clip: run.clip, t0: run.t0 }; this.pollAgent(); }
+      if (run && this.name === name) { this.agentJob = { id: run.id, clip: run.clip, t0: Date.now() - (run.age || 0) }; this.pollAgent(); }
+      this.recheck();
     } catch (e) { toast(errText(e), true); }
     this.onChange();
   }
@@ -219,6 +221,7 @@ export class Animator {
     this.closeClip(false);
     this.name = null;
     this.st = null;
+    this.checks = null;
     this.busy = null;
     this.editing = false;
     this.sel = null;
@@ -306,8 +309,12 @@ export class Animator {
   // быть внутри. Одежда слоями (куртка, рубашка) даёт много стенок подряд —
   // берём последнюю в пределах трети модели, а не вторую.
   inside(e) {
-    const v = this.viewer;
     this.ray(e);
+    return this.throughHits();
+  }
+
+  throughHits() {
+    const v = this.viewer;
     const hits = v.raycaster.intersectObject(v.root, true).filter((h) => h.object.isMesh && h.object.visible);
     if (!hits.length) return null;
     const a = hits[0];
@@ -322,8 +329,12 @@ export class Animator {
   placePoint(e) {
     const k = this.nextPoint();
     const p = k && this.inside(e);
-    if (!p) return;
+    if (p) this.setPoint(k, p);
+  }
+
+  setPoint(k, p) {
     this.markers[k] = p;
+    let saved = null;
     if (!this.nextPoint()) {
       // Пять точек есть — скелет «Человека»; дальше он правится как свой.
       this.joints = buildHuman(this.markers, this.localBox());
@@ -333,10 +344,22 @@ export class Animator {
       this.addFingers({ quiet: true });            // варежки — по форме кистей, если нашлись
       this.way = 'manual';
       this.tool = 'move';
-      this.saveRig();
+      saved = this.saveRig();
     }
     this.draw();
     this.onChange();
+    return saved;
+  }
+
+  // Точка в толще модели под местом [x, y] вида спереди (координаты модели) —
+  // как щелчок по нему; для команд Claude (src/mcp.js).
+  insideAt(x, y) {
+    const v = this.viewer;
+    const root = v.root;
+    root.updateMatrixWorld(true);
+    const from = root.localToWorld(new THREE.Vector3(x, y, this.localBox().max[2] + v.span));
+    v.raycaster.set(from, new THREE.Vector3(0, 0, -1).transformDirection(root.matrixWorld));
+    return this.throughHits();
   }
 
   undoPoint() {
@@ -403,8 +426,36 @@ export class Animator {
     if (!st || this.name !== name) return;
     this.st = st;
     this.editing = false;
+    this.checks = null;
     await this.show();
     this.onChange();
+    await this.recheck();
+  }
+
+  // Не тянется ли сетка в движениях и не уходит ли подошва под пол — считает
+  // сервер (anim.mjs, check): после привязки, после агента и при открытии.
+  async recheck() {
+    const name = this.name;
+    if (!this.st?.skin) { this.checks = null; return null; }
+    const r = await this.api('/check').catch(() => null);
+    if (this.name !== name) return null;
+    this.checks = r?.clips || null;
+    this.onChange();
+    return this.checks;
+  }
+
+  // Предупреждение: где сетка вытянулась. Привязка из прежней версии — лечится
+  // повторной привязкой; новая — значит, поза слишком крута.
+  stretchNote() {
+    const bad = (this.checks || []).filter((c) => c.stretch?.edges);
+    if (!bad.length) return false;
+    const c = [...bad].sort((a, b) => b.stretch.cm - a.stretch.cm)[0];
+    const old = (this.st.report?.v || 1) < 2;
+    return el('div', { class: 'notice anim-stretch' },
+      el('b', {}, t('anim.stretch.title')),
+      el('div', {}, t('anim.stretch.where', { name: c.name, frame: c.stretch.frame, times: c.stretch.times, bones: c.stretch.bones.map(boneLabel).join(', ') })),
+      bad.length > 1 && el('div', {}, t('anim.stretch.more', { names: bad.filter((x) => x !== c).map((x) => x.name).join(', ') })),
+      old ? el('button', { class: 'btn primary', title: t('tip.rebind'), onclick: () => this.bind() }, t('anim.rebind')) : el('div', {}, t('anim.stretch.pose')));
   }
 
   async cancelEdit() {
@@ -464,8 +515,11 @@ export class Animator {
     const { pts, tris } = this.modelPoints();
     let added = 0;
     if (!quiet) this.snapshot();
+    // У «Человека» пальцы — у обеих кистей: не разглядели одну, берём зеркально.
+    const human = this.rigType === 'human' && this.joints['handEnd.L'] && this.joints['handEnd.R'];
+    const both = human && bothFingers(pts, tris, this.joints, this.cx());
     for (const h of hands) {
-      const r = handFingers(pts, tris, this.joints[h.head], this.joints[h.tail]);
+      const r = both ? both[/^Left/.test(h.name) ? 'L' : 'R'] : handFingers(pts, tris, this.joints[h.head], this.joints[h.tail]);
       if (!r) continue;
       const side = /^Left/.test(h.name) ? 'Left' : /^Right/.test(h.name) ? 'Right' : null;
       const sfx = side ? '' : (h.name.match(/[._][LR]$/) || [''])[0];
@@ -997,12 +1051,14 @@ export class Animator {
     this.savePacks();
   }
 
-  async addClip(packId) {
+  async addClip(packId, props = {}) {
     const pack = this.packs.find((x) => x.id === packId) || this.packs[0] || await this.newPack();
     const clip = newClip({ name: t('anim.clip.n', { n: this.clips.length + 1 }), pack: pack.id });
+    Object.assign(clip, props);
     this.clips.push(clip);
     this.saveClip(clip, true);
     this.openClip(clip.id);
+    return clip;
   }
 
   openClip(id) {
@@ -1048,9 +1104,9 @@ export class Animator {
     this.onChange();
   }
 
-  async removeClip() {
+  async removeClip(ask = true) {
     const c = this.clip;
-    if (!c || !confirm(t('anim.clip.delete.confirm', { name: c.name }))) return;
+    if (!c || (ask && !confirm(t('anim.clip.delete.confirm', { name: c.name })))) return;
     this.closeClip(false);
     this.clips = this.clips.filter((x) => x.id !== c.id);
     try { await this.api(`/clips/${c.id}`, { method: 'DELETE' }); } catch (e) { toast(errText(e), true); }
@@ -1474,6 +1530,8 @@ export class Animator {
     ta.value = draft;
     const msg = (m) => el('div', { class: 'agent-msg ' + m.role },
       m.role === 'error' ? errText({ code: m.code, params: m.params, error: m.text }) : m.text,
+      ...(m.joins || []).map((j) => el('div', { class: 'agent-fact' }, '✓ ' + t('agent.join', { frame: j.frame, name: j.motion, at: j.at }))),
+      m.lift ? el('div', { class: 'agent-fact' }, '✓ ' + t(m.lift > 0 ? 'agent.lift' : 'agent.lower', { cm: Math.abs(m.lift) })) : null,
       m.cost ? el('span', { class: 'agent-cost' }, money(m.cost)) : null);
     const log = el('div', { class: 'agent-log' },
       ...(this.agentLog.length ? this.agentLog.map(msg) : [el('div', { class: 'muted agent-empty' }, t('agent.empty'))]),
@@ -1516,21 +1574,28 @@ export class Animator {
       const { job } = await this.api('/agent', { method: 'POST', body: { clip: clip.id, message: text, model: this.agentModel, context: this.agentContext() } });
       this.agentLog.push({ role: 'user', text });
       this.agentJob = { id: job, clip: clip.id, t0: Date.now() };
+      this.agentLast = null;
       const ta = this.agentCard.querySelector('textarea');
       if (ta) ta.value = '';
       this.renderAgent();
       this.pollAgent();
-    } catch (e) { toast(errText(e), true); }
+      return job;
+    } catch (e) { toast(errText(e), true); return null; }
   }
 
+  // Часы идут сами, от начала работы агента, а не от ответов сервера: ответ
+  // задержался или окно было за другими — время всё равно верное.
   pollAgent() {
     clearTimeout(this.agentTimer);
     const job = this.agentJob;
     if (!job || !this.name) return;
+    this.clock ||= setInterval(() => {
+      if (this.agentJob) this.tickAgent(); else { clearInterval(this.clock); this.clock = null; }
+    }, 500);
     this.agentTimer = setTimeout(async () => {
-      this.tickAgent();
       const st = await this.api(`/agent/${job.id}`).catch(() => null);
       if (this.agentJob !== job) return;
+      if (st && Number.isFinite(st.age)) job.t0 = Date.now() - st.age;
       if (!st || st.state === 'running') { if (st) job.phase = st.phase; this.pollAgent(); return; }
       this.agentJob = null;
       await this.agentDone(job.clip, st);
@@ -1539,6 +1604,7 @@ export class Animator {
 
   // Агент закончил: ключи уже в файле движения — забрать и показать на полосе.
   async agentDone(clipId, st) {
+    this.agentLast = { ...st, clip: clipId };
     const log = await this.api(`/chat/${clipId}`).catch(() => null);
     if (log && this.clip?.id === clipId) this.agentLog = log;
     if (st.state === 'done') {
@@ -1557,6 +1623,7 @@ export class Animator {
         this.togglePlay();              // сразу показать, что вышло
       }
       toast(t('agent.done'));
+      this.recheck();
     } else if (this.clip?.id === clipId) {
       this.renderAgent();
     }
@@ -1689,6 +1756,8 @@ export class Animator {
       wrap.append(field(el('div', { class: 'row between' },
         el('div', { class: 'anim-ok' }, '✓ ' + t('anim.bound')),
         el('button', { class: 'link-btn', title: t('tip.editRig'), onclick: () => this.editRig() }, t('anim.editRig')))));
+      const warn = this.stretchNote();
+      if (warn) wrap.append(warn);
       if (!this.clip) {
         const slider = el('input', {
           type: 'range', class: 'range', min: 0, max: 1, step: 0.01, value: this.bend,
